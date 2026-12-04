@@ -143,6 +143,27 @@ class ApiFootballOddsItem(BaseModel):
     bookmakers: list[ApiFootballBookmakerItem] = Field(default_factory=list)
 
 
+class ApiFootballPaging(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    current: int = 1
+    total: int = 1
+
+
+class ApiFootballAccountStatus(BaseModel):
+    """Account plan and daily request quota returned by `GET /status` (0 quota cost)."""
+
+    plan: str
+    active: bool = True
+    end: str | None = None
+    requests_current: int = 0
+    requests_limit_day: int = 100
+
+    @property
+    def requests_remaining(self) -> int:
+        return max(0, self.requests_limit_day - self.requests_current)
+
+
 class ApiFootballEnvelope(BaseModel):
     """Top-level response envelope returned by v3.football.api-sports.io."""
 
@@ -152,4 +173,5 @@ class ApiFootballEnvelope(BaseModel):
     parameters: dict[str, Any] | list[Any] = Field(default_factory=dict)
     errors: dict[str, Any] | list[Any] = Field(default_factory=dict)
     results: int = 0
-    response: list[dict[str, Any]] = Field(default_factory=list)
+    paging: ApiFootballPaging = Field(default_factory=ApiFootballPaging)
+    response: list[dict[str, Any]] | dict[str, Any] = Field(default_factory=list)

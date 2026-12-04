@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import time
 from datetime import UTC, date, datetime
 from typing import Annotated, Literal
 
@@ -29,11 +30,13 @@ from football_analytics.ingestion.api_football import (
     DEFAULT_API_FOOTBALL_LEAGUES,
     ApiFootballClient,
     ApiFootballError,
+    ApiFootballQuotaError,
     sync_competition_season,
 )
 
 from .dependencies import get_db_session
 from .schemas import (
+    ApiFootballAccountStatusSchema,
     ApiFootballSyncRequest,
     ApiFootballSyncResponse,
     BettingMarketsSchema,
@@ -1051,27 +1054,58 @@ def create_app() -> FastAPI:
         payload["slug"] = saved.slug
         return EvaluationResponse.model_validate(payload)
 
+    status_cache: dict[str, object] = {"expires_at": 0.0, "value": None}
+
+    def _get_cached_account_status(
+        *,
+        force_refresh: bool = False,
+    ) -> ApiFootballAccountStatusSchema | None:
+        if not os.getenv("API_FOOTBALL_KEY", "").strip():
+            return None
+        now = time.monotonic()
+        if not force_refresh and now < float(status_cache["expires_at"]):  # type: ignore[arg-type]
+            return status_cache["value"]  # type: ignore[return-value]
+        try:
+            live_status = ApiFootballClient().fetch_status()
+            parsed = ApiFootballAccountStatusSchema(
+                plan=live_status.plan,
+                active=live_status.active,
+                end=live_status.end,
+                requests_current=live_status.requests_current,
+                requests_limit_day=live_status.requests_limit_day,
+                requests_remaining=live_status.requests_remaining,
+            )
+        except ApiFootballError:
+            parsed = None
+        status_cache["value"] = parsed
+        status_cache["expires_at"] = now + 60.0
+        return parsed
+
     @app.get(
         "/api/v1/sync/status",
         response_model=SyncStatusResponse,
         tags=["Live API Sync (api-football.com)"],
         summary=(
-            "Get live sync configuration status, supported leagues, and audit logs"
+            "Get live sync configuration status, account quota, supported "
+            "leagues, and audit logs"
         ),
         response_description=(
-            "Configuration status, supported league mappings, and 10 most "
-            "recent sync audit logs."
+            "Configuration status, 0-cost live quota status, supported league "
+            "mappings, and 10 most recent sync audit logs."
         ),
     )
     def get_sync_status(
         session: DbSessionDep,
     ) -> SyncStatusResponse:
-        """Inspect whether `API_FOOTBALL_KEY` is configured, list built-in
-        league ID mappings, and view recent synchronization audit logs.
+        """Inspect whether `API_FOOTBALL_KEY` is configured, check 0-cost live
+        quota via `GET /status`, list built-in league ID mappings, and view
+        recent synchronization audit logs.
         """
         logs = FootballRepository(session).list_sync_logs(limit=10)
+        configured = bool(os.getenv("API_FOOTBALL_KEY", "").strip())
         return SyncStatusResponse(
-            api_football_configured=bool(os.getenv("API_FOOTBALL_KEY", "").strip()),
+            api_football_configured=configured,
+            account_status=_get_cached_account_status() if configured else None,
             supported_leagues=[
                 {
                     "code": spec.code,
@@ -1116,7 +1150,14 @@ def create_app() -> FastAPI:
                     "Missing `API_FOOTBALL_KEY`, unmapped competition code, or "
                     "upstream provider error."
                 ),
-            }
+            },
+            429: {
+                "model": ErrorResponse,
+                "description": (
+                    "Daily API-Football quota reserve reached or per-minute "
+                    "rate limit exceeded."
+                ),
+            },
         },
     )
     def trigger_api_football_sync(
@@ -1136,8 +1177,14 @@ def create_app() -> FastAPI:
                 season_name=request.season_name,
                 include_odds=request.include_odds,
                 include_statistics_for_new=request.include_statistics_for_new,
+                max_stats_requests=request.max_stats_requests,
+                max_odds_pages=request.max_odds_pages,
             )
             session.commit()
+            status_cache["expires_at"] = 0.0
+        except ApiFootballQuotaError as error:
+            session.rollback()
+            raise HTTPException(status_code=429, detail=str(error)) from error
         except (ApiFootballError, ValueError) as error:
             session.rollback()
             raise HTTPException(status_code=400, detail=str(error)) from error
@@ -1152,6 +1199,9 @@ def create_app() -> FastAPI:
             upserted_scheduled_fixtures=summary.upserted_scheduled_fixtures,
             synced_odds_records=summary.synced_odds_records,
             requests_remaining=summary.requests_remaining,
+            requests_used=summary.requests_used,
+            stats_fetched=summary.stats_fetched,
+            stats_skipped_due_to_budget=summary.stats_skipped_due_to_budget,
         )
 
     return app

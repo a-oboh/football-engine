@@ -1752,9 +1752,28 @@ class ApiFootballSyncRequest(BaseModel):
         default=False,
         description=(
             "Whether to fetch team match statistics (shots, corners, cards) "
-            "for newly ingested completed matches."
+            "for newly ingested completed matches (bounded by `max_stats_requests`)."
         ),
         examples=[False],
+    )
+    max_stats_requests: int = Field(
+        default=5,
+        ge=0,
+        le=20,
+        description=(
+            "Maximum per-match `/fixtures/statistics` API calls allowed in a "
+            "single sync run (protects 100 req/day free-tier quotas)."
+        ),
+        examples=[5],
+    )
+    max_odds_pages: int = Field(
+        default=2,
+        ge=1,
+        le=10,
+        description=(
+            "Maximum paginated `/odds` pages to fetch when `include_odds=True`."
+        ),
+        examples=[2],
     )
 
 
@@ -1808,6 +1827,35 @@ class ApiFootballSyncResponse(BaseModel):
         ),
         examples=[85],
     )
+    requests_used: int = Field(
+        default=0,
+        description="Number of daily quota requests consumed by this sync run.",
+        examples=[1],
+    )
+    stats_fetched: int = Field(
+        default=0,
+        description="Number of matches enriched via `/fixtures/statistics`.",
+        examples=[0],
+    )
+    stats_skipped_due_to_budget: int = Field(
+        default=0,
+        description=(
+            "Number of newly created matches whose `/fixtures/statistics` calls "
+            "were skipped to stay within the free-tier request budget."
+        ),
+        examples=[0],
+    )
+
+
+class ApiFootballAccountStatusSchema(BaseModel):
+    """Live API-Football subscription plan and daily quota (`GET /status`, 0 quota cost)."""
+
+    plan: str = Field(..., examples=["Free"])
+    active: bool = Field(..., examples=[True])
+    end: str | None = Field(default=None, examples=["2027-12-01T00:00:00+00:00"])
+    requests_current: int = Field(..., examples=[1])
+    requests_limit_day: int = Field(..., examples=[100])
+    requests_remaining: int = Field(..., examples=[99])
 
 
 class SyncLogItemSchema(BaseModel):
@@ -1860,12 +1908,19 @@ class SyncLogItemSchema(BaseModel):
 
 
 class SyncStatusResponse(BaseModel):
-    """Configuration status, supported leagues, and recent sync audit logs."""
+    """Configuration status, live quota, supported leagues, and recent sync audit logs."""
 
     api_football_configured: bool = Field(
         ...,
         description="Whether an API_FOOTBALL_KEY environment variable is configured.",
         examples=[True],
+    )
+    account_status: ApiFootballAccountStatusSchema | None = Field(
+        default=None,
+        description=(
+            "Live plan and daily quota from `GET /status` (0 quota cost), "
+            "when `API_FOOTBALL_KEY` is configured and reachable."
+        ),
     )
     supported_leagues: list[dict[str, object]] = Field(
         ...,

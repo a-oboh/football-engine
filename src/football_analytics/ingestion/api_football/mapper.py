@@ -31,11 +31,11 @@ DEFAULT_API_FOOTBALL_LEAGUES: dict[str, ApiFootballLeagueSpec] = {
         api_football_id=39,
         country="England",
     ),
-    "ENG_CHAMP": ApiFootballLeagueSpec(
-        code="ENG_CHAMP",
-        name="Championship",
-        api_football_id=40,
-        country="England",
+    "LA_LIGA": ApiFootballLeagueSpec(
+        code="LA_LIGA",
+        name="La Liga",
+        api_football_id=140,
+        country="Spain",
     ),
     "ITALY_SERIE_A": ApiFootballLeagueSpec(
         code="ITALY_SERIE_A",
@@ -43,11 +43,23 @@ DEFAULT_API_FOOTBALL_LEAGUES: dict[str, ApiFootballLeagueSpec] = {
         api_football_id=135,
         country="Italy",
     ),
-    "LA_LIGA": ApiFootballLeagueSpec(
-        code="LA_LIGA",
-        name="La Liga",
-        api_football_id=140,
-        country="Spain",
+    "BUNDESLIGA": ApiFootballLeagueSpec(
+        code="BUNDESLIGA",
+        name="Bundesliga",
+        api_football_id=78,
+        country="Germany",
+    ),
+    "LIGUE_1": ApiFootballLeagueSpec(
+        code="LIGUE_1",
+        name="Ligue 1",
+        api_football_id=61,
+        country="France",
+    ),
+    "ENG_CHAMP": ApiFootballLeagueSpec(
+        code="ENG_CHAMP",
+        name="Championship",
+        api_football_id=40,
+        country="England",
     ),
 }
 

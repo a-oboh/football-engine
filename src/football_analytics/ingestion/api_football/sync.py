@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from football_analytics.db.repository import FootballRepository
 
-from .client import ApiFootballClient
+from .client import ApiFootballClient, ApiFootballQuotaError
 from .mapper import (
     COMPLETED_STATUSES,
     DEFAULT_API_FOOTBALL_LEAGUES,
@@ -31,6 +31,9 @@ class ApiFootballSyncSummary:
     upserted_scheduled_fixtures: int
     synced_odds_records: int
     requests_remaining: int | None
+    requests_used: int = 0
+    stats_fetched: int = 0
+    stats_skipped_due_to_budget: int = 0
 
 
 def sync_competition_season(
@@ -43,8 +46,15 @@ def sync_competition_season(
     api_football_league_id: int | None = None,
     include_odds: bool = False,
     include_statistics_for_new: bool = False,
+    max_stats_requests: int = 5,
+    max_odds_pages: int = 2,
 ) -> ApiFootballSyncSummary:
-    """Sync completed matches and scheduled fixtures for one league season."""
+    """Sync completed matches and scheduled fixtures for one league season.
+
+    Respects free-tier request budgets (100 req/day, 10 req/min) by capping
+    per-match statistics fetches (`max_stats_requests`) and odds pagination
+    (`max_odds_pages`), and skipping `/odds` when there are no upcoming fixtures.
+    """
     code = competition_code.strip().upper()
     default_spec = DEFAULT_API_FOOTBALL_LEAGUES.get(code)
     resolved_league_id = api_football_league_id or (
@@ -71,6 +81,7 @@ def sync_competition_season(
         api_football_year=season_year,
     )
 
+    requests_before = client.requests_made
     fixture_items, remaining = client.fetch_fixtures(
         league_id=resolved_league_id,
         season_year=season_year,
@@ -80,6 +91,10 @@ def sync_competition_season(
     existing_completed = 0
     upserted_scheduled = 0
     synced_odds = 0
+    stats_fetched = 0
+    stats_skipped_due_to_budget = 0
+    stats_budget = max(0, max_stats_requests)
+    quota_exhausted_for_extras = False
 
     for item in fixture_items:
         if item.league.logo and not competition.logo_url:
@@ -118,19 +133,27 @@ def sync_competition_season(
             if created:
                 created_completed += 1
                 if include_statistics_for_new:
-                    stat_items, remaining = client.fetch_fixture_statistics(
-                        fixture_id=item.fixture.id
-                    )
-                    mapped_stats = transform_api_football_statistics(
-                        stat_items,
-                        home_api_team_id=item.teams.home.id,
-                        away_api_team_id=item.teams.away.id,
-                    )
-                    if mapped_stats is not None:
-                        repository.create_match_statistics(
-                            match_id=match.id,
-                            **mapped_stats,
-                        )
+                    if quota_exhausted_for_extras or stats_fetched >= stats_budget:
+                        stats_skipped_due_to_budget += 1
+                    else:
+                        try:
+                            stat_items, remaining = client.fetch_fixture_statistics(
+                                fixture_id=item.fixture.id
+                            )
+                            stats_fetched += 1
+                            mapped_stats = transform_api_football_statistics(
+                                stat_items,
+                                home_api_team_id=item.teams.home.id,
+                                away_api_team_id=item.teams.away.id,
+                            )
+                            if mapped_stats is not None:
+                                repository.create_match_statistics(
+                                    match_id=match.id,
+                                    **mapped_stats,
+                                )
+                        except ApiFootballQuotaError:
+                            quota_exhausted_for_extras = True
+                            stats_skipped_due_to_budget += 1
             else:
                 existing_completed += 1
 
@@ -153,11 +176,15 @@ def sync_competition_season(
             )
             upserted_scheduled += 1
 
-    if include_odds:
-        odds_items, remaining = client.fetch_odds(
-            league_id=resolved_league_id,
-            season_year=season_year,
-        )
+    if include_odds and upserted_scheduled > 0 and not quota_exhausted_for_extras:
+        try:
+            odds_items, remaining = client.fetch_odds(
+                league_id=resolved_league_id,
+                season_year=season_year,
+                max_pages=max_odds_pages,
+            )
+        except ApiFootballQuotaError:
+            odds_items = []
         scheduled_by_api_id = {
             row.api_football_fixture_id: row.id
             for row in repository.list_scheduled_fixtures(
@@ -178,6 +205,8 @@ def sync_competition_season(
                     odds_items=normalized_odds,
                 )
 
+    requests_used = client.requests_made - requests_before
+
     repository.record_sync_log(
         endpoint="/fixtures",
         competition_code=code,
@@ -190,6 +219,9 @@ def sync_competition_season(
             "existing_completed_matches": existing_completed,
             "upserted_scheduled_fixtures": upserted_scheduled,
             "synced_odds_records": synced_odds,
+            "requests_used": requests_used,
+            "stats_fetched": stats_fetched,
+            "stats_skipped_due_to_budget": stats_skipped_due_to_budget,
         },
     )
 
@@ -203,4 +235,7 @@ def sync_competition_season(
         upserted_scheduled_fixtures=upserted_scheduled,
         synced_odds_records=synced_odds,
         requests_remaining=remaining,
+        requests_used=requests_used,
+        stats_fetched=stats_fetched,
+        stats_skipped_due_to_budget=stats_skipped_due_to_budget,
     )

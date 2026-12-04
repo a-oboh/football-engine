@@ -44,6 +44,23 @@ def main() -> None:
     sync_parser.add_argument("--league-id", type=int, default=None)
     sync_parser.add_argument("--include-odds", action="store_true")
     sync_parser.add_argument("--include-stats", action="store_true")
+    sync_parser.add_argument(
+        "--max-stats-requests",
+        type=int,
+        default=5,
+        help="Maximum /fixtures/statistics requests per sync (default: 5)",
+    )
+    sync_parser.add_argument(
+        "--max-odds-pages",
+        type=int,
+        default=2,
+        help="Maximum /odds pages per sync (default: 2)",
+    )
+
+    subcommands.add_parser(
+        "api-status",
+        help="Check API-Football subscription plan and daily quota (0 quota cost)",
+    )
 
     predict_parser = subcommands.add_parser(
         "predict",
@@ -115,6 +132,23 @@ def main() -> None:
         )
         return
 
+    if arguments.command == "api-status":
+        status = ApiFootballClient().fetch_status()
+        print(
+            json.dumps(
+                {
+                    "plan": status.plan,
+                    "active": status.active,
+                    "end": status.end,
+                    "requests_current": status.requests_current,
+                    "requests_limit_day": status.requests_limit_day,
+                    "requests_remaining": status.requests_remaining,
+                },
+                indent=2,
+            )
+        )
+        return
+
     if arguments.command == "sync-fixtures":
         client = ApiFootballClient()
         with SessionLocal() as session:
@@ -127,6 +161,8 @@ def main() -> None:
                 api_football_league_id=arguments.league_id,
                 include_odds=arguments.include_odds,
                 include_statistics_for_new=arguments.include_stats,
+                max_stats_requests=arguments.max_stats_requests,
+                max_odds_pages=arguments.max_odds_pages,
             )
             session.commit()
         print(
@@ -140,6 +176,9 @@ def main() -> None:
                     "existing_completed_matches": summary.existing_completed_matches,
                     "upserted_scheduled_fixtures": summary.upserted_scheduled_fixtures,
                     "synced_odds_records": summary.synced_odds_records,
+                    "requests_used": summary.requests_used,
+                    "stats_fetched": summary.stats_fetched,
+                    "stats_skipped_due_to_budget": summary.stats_skipped_due_to_budget,
                     "requests_remaining": summary.requests_remaining,
                 },
                 indent=2,
