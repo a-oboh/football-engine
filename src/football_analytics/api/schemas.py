@@ -43,9 +43,22 @@ class HealthResponse(BaseModel):
         ...,
         description=(
             "Whether an API_FOOTBALL_KEY environment variable is configured "
-            "for live sync."
+            "for live sync fallback."
         ),
         examples=[True],
+    )
+    football_data_configured: bool = Field(
+        default=False,
+        description=(
+            "Whether a FOOTBALL_DATA_API_KEY environment variable is configured "
+            "for primary live sync via football-data.org (v4)."
+        ),
+        examples=[True],
+    )
+    primary_sync_provider: Literal["football-data", "api-football", "none"] = Field(
+        default="none",
+        description="Active primary live synchronization provider.",
+        examples=["football-data"],
     )
     timestamp: datetime = Field(
         ...,
@@ -82,6 +95,11 @@ class CompetitionItemResponse(BaseModel):
         default=None,
         description="Corresponding league ID on api-football.com (v3), if mapped.",
         examples=[39],
+    )
+    football_data_code: str | None = Field(
+        default=None,
+        description="Corresponding competition code on football-data.org (v4), if mapped.",
+        examples=["PL"],
     )
     country: str | None = Field(
         default=None,
@@ -222,6 +240,18 @@ class OverviewResponse(BaseModel):
             "Whether live fixture/odds sync via api-football.com is configured."
         ),
         examples=[True],
+    )
+    football_data_configured: bool = Field(
+        default=False,
+        description=(
+            "Whether primary live fixture sync via football-data.org is configured."
+        ),
+        examples=[True],
+    )
+    primary_sync_provider: Literal["football-data", "api-football", "none"] = Field(
+        default="none",
+        description="Active primary live synchronization provider.",
+        examples=["football-data"],
     )
 
 
@@ -564,17 +594,22 @@ class MatchDetailResponse(BaseModel):
 
 
 class ScheduledFixtureResponse(BaseModel):
-    """Upcoming or recently scheduled fixture synced from api-football.com."""
+    """Upcoming or recently scheduled fixture synced from a live provider."""
 
     id: int = Field(
         ...,
         description="Internal scheduled fixture ID.",
         examples=[7],
     )
-    api_football_fixture_id: int = Field(
-        ...,
-        description="External api-football.com fixture ID.",
+    api_football_fixture_id: int | None = Field(
+        default=None,
+        description="External api-football.com fixture ID, if synced from API-Football.",
         examples=[1208155],
+    )
+    football_data_match_id: int | None = Field(
+        default=None,
+        description="External football-data.org match ID, if synced from football-data.org.",
+        examples=[507421],
     )
     competition_code: str = Field(
         ...,
@@ -1907,25 +1942,131 @@ class SyncLogItemSchema(BaseModel):
     )
 
 
+class LiveSyncRequest(BaseModel):
+    """Parameters for unified live synchronization (football-data.org primary, api-football.com fallback)."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [
+                {
+                    "competition_code": "EPL",
+                    "season_name": "2026-27",
+                    "provider": "auto",
+                    "include_odds": False,
+                    "include_statistics_for_new": False,
+                }
+            ]
+        }
+    )
+
+    competition_code: str = Field(
+        ...,
+        min_length=1,
+        description="Competition code to synchronize (e.g. 'EPL', 'LA_LIGA', 'ITALY_SERIE_A').",
+        examples=["EPL"],
+    )
+    season_name: str = Field(
+        ...,
+        min_length=4,
+        description="Canonical season name (e.g. '2026-27').",
+        examples=["2026-27"],
+    )
+    provider: Literal["auto", "football-data", "api-football"] = Field(
+        default="auto",
+        description=(
+            "'auto' uses football-data.org first and falls back to api-football.com if unavailable."
+        ),
+        examples=["auto"],
+    )
+    include_odds: bool = Field(
+        default=False,
+        description="API-Football only: fetch pre-match bookmaker 1X2 odds for upcoming fixtures.",
+    )
+    include_statistics_for_new: bool = Field(
+        default=False,
+        description="API-Football only: fetch match statistics for newly ingested matches.",
+    )
+    max_stats_requests: int = Field(
+        default=5,
+        ge=0,
+        le=20,
+        description="API-Football only: maximum /fixtures/statistics calls per sync.",
+    )
+    max_odds_pages: int = Field(
+        default=2,
+        ge=1,
+        le=10,
+        description="API-Football only: maximum /odds pages per sync.",
+    )
+
+
+class LiveSyncResponse(BaseModel):
+    """Summary of a unified live synchronization run."""
+
+    provider: Literal["football-data", "api-football"] = Field(
+        ...,
+        description="Provider that fulfilled the synchronization request.",
+        examples=["football-data"],
+    )
+    competition_code: str = Field(..., examples=["EPL"])
+    season_name: str = Field(..., examples=["2026-27"])
+    season_year: int = Field(..., examples=[2026])
+    external_competition_id: str = Field(
+        ...,
+        description="Provider competition identifier ('PL' for football-data.org or '39' for api-football.com).",
+        examples=["PL"],
+    )
+    created_completed_matches: int = Field(..., examples=[130])
+    existing_completed_matches: int = Field(..., examples=[0])
+    upserted_scheduled_fixtures: int = Field(..., examples=[250])
+    synced_odds_records: int = Field(default=0, examples=[0])
+    requests_remaining: int | None = Field(
+        default=None,
+        description="Remaining provider quota (minute budget for football-data.org, daily budget for api-football.com).",
+        examples=[9],
+    )
+    requests_used: int = Field(default=0, examples=[1])
+    stats_fetched: int = Field(default=0, examples=[0])
+    stats_skipped_due_to_budget: int = Field(default=0, examples=[0])
+    fallback_used: bool = Field(
+        default=False,
+        description="Whether the sync fell back from football-data.org to api-football.com.",
+    )
+    fallback_reason: str | None = Field(
+        default=None,
+        description="Explanation for why fallback was triggered, when applicable.",
+    )
+
+
 class SyncStatusResponse(BaseModel):
     """Configuration status, live quota, supported leagues, and recent sync audit logs."""
 
+    football_data_configured: bool = Field(
+        default=False,
+        description="Whether a FOOTBALL_DATA_API_KEY environment variable is configured.",
+        examples=[True],
+    )
     api_football_configured: bool = Field(
         ...,
         description="Whether an API_FOOTBALL_KEY environment variable is configured.",
         examples=[True],
     )
+    primary_sync_provider: Literal["football-data", "api-football", "none"] = Field(
+        default="none",
+        description="Active primary live synchronization provider.",
+        examples=["football-data"],
+    )
     account_status: ApiFootballAccountStatusSchema | None = Field(
         default=None,
         description=(
-            "Live plan and daily quota from `GET /status` (0 quota cost), "
+            "Live plan and daily quota from api-football.com `GET /status` (0 quota cost), "
             "when `API_FOOTBALL_KEY` is configured and reachable."
         ),
     )
     supported_leagues: list[dict[str, object]] = Field(
         ...,
         description=(
-            "Built-in competition codes and their mapped api-football.com league IDs."
+            "Built-in competition codes with football-data.org codes and api-football.com league IDs."
         ),
     )
     recent_logs: list[SyncLogItemSchema] = Field(

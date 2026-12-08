@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import secrets
+import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
@@ -27,62 +29,183 @@ from .models import (
     TeamAlias,
 )
 
-# Common cross-source aliases between football-data.co.uk CSVs and api-football.com v3
+# Common cross-source aliases between football-data.co.uk CSVs, football-data.org v4,
+# and api-football.com v3
 _CROSS_SOURCE_TEAM_EQUIVALENTS: dict[str, tuple[str, ...]] = {
-    "Manchester United": ("Man United", "Manchester Utd"),
-    "Man United": ("Manchester United", "Manchester Utd"),
-    "Manchester City": ("Man City",),
-    "Man City": ("Manchester City",),
-    "Nottingham Forest": ("Nott'm Forest", "Nottingham"),
-    "Nott'm Forest": ("Nottingham Forest", "Nottingham"),
-    "Tottenham": ("Spurs", "Tottenham Hotspur"),
-    "Spurs": ("Tottenham", "Tottenham Hotspur"),
-    "Newcastle": ("Newcastle United", "Newcastle Utd"),
-    "Newcastle United": ("Newcastle", "Newcastle Utd"),
-    "Wolverhampton Wanderers": ("Wolves", "Wolverhampton"),
-    "Wolves": ("Wolverhampton Wanderers", "Wolverhampton"),
-    "Brighton": ("Brighton & Hove Albion", "Brighton and Hove Albion"),
-    "West Ham": ("West Ham United",),
-    "West Ham United": ("West Ham",),
-    "Leicester": ("Leicester City",),
-    "Leicester City": ("Leicester",),
-    "Leeds": ("Leeds United",),
-    "Leeds United": ("Leeds",),
-    "Sheffield United": ("Sheffield Utd",),
-    "Sheffield Utd": ("Sheffield United",),
-    "Sheffield Wednesday": ("Sheffield Weds",),
-    "Sheffield Weds": ("Sheffield Wednesday",),
-    "West Bromwich Albion": ("West Brom",),
-    "West Brom": ("West Bromwich Albion",),
-    "Queens Park Rangers": ("QPR",),
-    "QPR": ("Queens Park Rangers",),
-    "Blackburn Rovers": ("Blackburn",),
-    "Blackburn": ("Blackburn Rovers",),
-    "Preston North End": ("Preston",),
-    "Preston": ("Preston North End",),
-    "Oxford United": ("Oxford",),
-    "Oxford": ("Oxford United",),
-    "Atletico Madrid": ("Ath Madrid", "Atlético Madrid"),
-    "Ath Madrid": ("Atletico Madrid", "Atlético Madrid"),
-    "Athletic Club": ("Ath Bilbao", "Athletic Bilbao"),
-    "Ath Bilbao": ("Athletic Club", "Athletic Bilbao"),
-    "Real Sociedad": ("Sociedad",),
-    "Sociedad": ("Real Sociedad",),
-    "Real Betis": ("Betis",),
-    "Betis": ("Real Betis",),
-    "Celta Vigo": ("Celta",),
-    "Celta": ("Celta Vigo",),
-    "Espanyol": ("RCD Espanyol",),
-    "Alaves": ("Deportivo Alaves", "Alavés"),
+    "Manchester United": ("Man United", "Manchester Utd", "Manchester United FC"),
+    "Man United": ("Manchester United", "Manchester Utd", "Manchester United FC"),
+    "Manchester City": ("Man City", "Manchester City FC"),
+    "Man City": ("Manchester City", "Manchester City FC"),
+    "Nottingham Forest": ("Nott'm Forest", "Nottingham", "Nottingham Forest FC"),
+    "Nott'm Forest": ("Nottingham Forest", "Nottingham", "Nottingham Forest FC"),
+    "Nottingham": ("Nott'm Forest", "Nottingham Forest", "Nottingham Forest FC"),
+    "Tottenham": ("Spurs", "Tottenham Hotspur", "Tottenham Hotspur FC"),
+    "Spurs": ("Tottenham", "Tottenham Hotspur", "Tottenham Hotspur FC"),
+    "Newcastle": ("Newcastle United", "Newcastle Utd", "Newcastle United FC"),
+    "Newcastle United": ("Newcastle", "Newcastle Utd", "Newcastle United FC"),
+    "Wolverhampton Wanderers": ("Wolves", "Wolverhampton", "Wolverhampton Wanderers FC"),
+    "Wolverhampton": ("Wolves", "Wolverhampton Wanderers", "Wolverhampton Wanderers FC"),
+    "Wolves": ("Wolverhampton Wanderers", "Wolverhampton", "Wolverhampton Wanderers FC"),
+    "Brighton": (
+        "Brighton Hove",
+        "Brighton & Hove Albion",
+        "Brighton and Hove Albion",
+        "Brighton & Hove Albion FC",
+    ),
+    "Brighton Hove": (
+        "Brighton",
+        "Brighton & Hove Albion",
+        "Brighton and Hove Albion",
+    ),
+    "West Ham": ("West Ham United", "West Ham United FC"),
+    "West Ham United": ("West Ham", "West Ham United FC"),
+    "Leicester": ("Leicester City", "Leicester City FC"),
+    "Leicester City": ("Leicester", "Leicester City FC"),
+    "Leeds": ("Leeds United", "Leeds United FC"),
+    "Leeds United": ("Leeds", "Leeds United FC"),
+    "Ipswich": ("Ipswich Town", "Ipswich Town FC"),
+    "Ipswich Town": ("Ipswich", "Ipswich Town FC"),
+    "Coventry": ("Coventry City", "Coventry City FC"),
+    "Coventry City": ("Coventry", "Coventry City FC"),
+    "Hull": ("Hull City", "Hull City AFC"),
+    "Hull City": ("Hull", "Hull City AFC"),
+    "Sheffield United": ("Sheffield Utd", "Sheffield United FC"),
+    "Sheffield Utd": ("Sheffield United", "Sheffield United FC"),
+    "Sheffield Wednesday": ("Sheffield Weds", "Sheffield Wednesday FC"),
+    "Sheffield Weds": ("Sheffield Wednesday", "Sheffield Wednesday FC"),
+    "West Bromwich Albion": ("West Brom", "West Bromwich Albion FC"),
+    "West Brom": ("West Bromwich Albion", "West Bromwich Albion FC"),
+    "Queens Park Rangers": ("QPR", "Queens Park Rangers FC"),
+    "QPR": ("Queens Park Rangers", "Queens Park Rangers FC"),
+    "Blackburn Rovers": ("Blackburn", "Blackburn Rovers FC"),
+    "Blackburn": ("Blackburn Rovers", "Blackburn Rovers FC"),
+    "Preston North End": ("Preston", "Preston North End FC"),
+    "Preston": ("Preston North End", "Preston North End FC"),
+    "Oxford United": ("Oxford", "Oxford United FC"),
+    "Oxford": ("Oxford United", "Oxford United FC"),
+    "Atletico Madrid": (
+        "Ath Madrid",
+        "Atleti",
+        "Atlético Madrid",
+        "Club Atlético de Madrid",
+    ),
+    "Ath Madrid": (
+        "Atletico Madrid",
+        "Atleti",
+        "Atlético Madrid",
+        "Club Atlético de Madrid",
+    ),
+    "Atleti": (
+        "Ath Madrid",
+        "Atletico Madrid",
+        "Atlético Madrid",
+        "Club Atlético de Madrid",
+    ),
+    "Athletic Club": ("Ath Bilbao", "Athletic", "Athletic Bilbao"),
+    "Ath Bilbao": ("Athletic Club", "Athletic", "Athletic Bilbao"),
+    "Athletic": ("Ath Bilbao", "Athletic Club", "Athletic Bilbao"),
+    "Barcelona": ("Barça", "Barca", "FC Barcelona"),
+    "Barca": ("Barcelona", "FC Barcelona"),
+    "Real Sociedad": ("Sociedad", "Real Sociedad de Fútbol"),
+    "Sociedad": ("Real Sociedad", "Real Sociedad de Fútbol"),
+    "Real Betis": ("Betis", "Real Betis Balompié"),
+    "Betis": ("Real Betis", "Real Betis Balompié"),
+    "Celta Vigo": ("Celta", "RC Celta de Vigo"),
+    "Celta": ("Celta Vigo", "RC Celta de Vigo"),
+    "Espanyol": ("Espanol", "RCD Espanyol", "RCD Espanyol de Barcelona"),
+    "Espanol": ("Espanyol", "RCD Espanyol", "RCD Espanyol de Barcelona"),
+    "Rayo Vallecano": ("Vallecano", "Rayo Vallecano de Madrid"),
+    "Vallecano": ("Rayo Vallecano", "Rayo Vallecano de Madrid"),
+    "Alaves": ("Deportivo Alaves", "Alavés", "Deportivo Alavés"),
+    "Deportivo Alaves": ("Alaves", "Alavés", "Deportivo Alavés"),
     "Sporting Gijon": ("Sp Gijon",),
     "Sp Gijon": ("Sporting Gijon",),
-    "Inter": ("Internazionale", "Inter Milan"),
+    "Racing Santander": ("Santander",),
+    "Santander": ("Racing Santander",),
+    "Deportivo La Coruna": ("La Coruna", "Deportivo"),
+    "La Coruna": ("Deportivo La Coruna", "Deportivo"),
+    "Inter": ("Internazionale", "Inter Milan", "FC Internazionale Milano"),
+    "Internazionale": ("Inter", "Inter Milan", "FC Internazionale Milano"),
     "AC Milan": ("Milan",),
     "Milan": ("AC Milan",),
-    "Hellas Verona": ("Verona",),
-    "Verona": ("Hellas Verona",),
+    "Hellas Verona": ("Verona", "Hellas Verona FC"),
+    "Verona": ("Hellas Verona", "Hellas Verona FC"),
     "SPAL": ("Spal",),
+    "Bayern Munich": ("Bayern", "FC Bayern München", "Bayern Munchen"),
+    "Bayern": ("Bayern Munich", "FC Bayern München", "Bayern Munchen"),
+    "Bayern Munchen": ("Bayern Munich", "Bayern", "FC Bayern München"),
+    "Borussia Dortmund": ("Dortmund",),
+    "Dortmund": ("Borussia Dortmund",),
+    "Bayer Leverkusen": ("Leverkusen", "Bayer 04 Leverkusen"),
+    "Leverkusen": ("Bayer Leverkusen", "Bayer 04 Leverkusen"),
+    "Eintracht Frankfurt": ("Ein Frankfurt", "Frankfurt"),
+    "Ein Frankfurt": ("Eintracht Frankfurt", "Frankfurt"),
+    "Frankfurt": ("Ein Frankfurt", "Eintracht Frankfurt"),
+    "Borussia Monchengladbach": ("M'gladbach", "Gladbach", "Borussia Mönchengladbach"),
+    "M'gladbach": ("Borussia Monchengladbach", "Gladbach", "Borussia Mönchengladbach"),
+    "Werder Bremen": ("Bremen", "SV Werder Bremen"),
+    "Bremen": ("Werder Bremen", "SV Werder Bremen"),
+    "RB Leipzig": ("Leipzig",),
+    "Leipzig": ("RB Leipzig",),
+    "FC Koln": ("Koln", "Köln", "1. FC Köln"),
+    "Koln": ("FC Koln", "Köln", "1. FC Köln"),
+    "St Pauli": ("St. Pauli", "FC St. Pauli 1910"),
+    "St. Pauli": ("St Pauli", "FC St. Pauli 1910"),
+    "Paris Saint-Germain": ("Paris SG", "PSG", "Paris Saint-Germain FC"),
+    "Paris SG": ("Paris Saint-Germain", "PSG", "Paris Saint-Germain FC"),
+    "PSG": ("Paris SG", "Paris Saint-Germain", "Paris Saint-Germain FC"),
+    "St Etienne": ("Saint-Etienne", "AS Saint-Étienne", "Saint-Étienne"),
+    "Saint-Etienne": ("St Etienne", "AS Saint-Étienne", "Saint-Étienne"),
 }
+
+_CLUB_PREFIX_RE = re.compile(
+    r"^(?:1\.\s*(?:fc|fsv)|fc|afc|cf|sc|ac|as|ssc|ss|sv|tsv|vfb|vfl|rcd|rc|ud|ca|cd|sd|ogc|aj|us|bc|tsg)\s+",
+    re.IGNORECASE,
+)
+_CLUB_SUFFIX_RE = re.compile(
+    r"\s+(?:fc|afc|cf|sc|ac|ssc|bc|osc|sco|hsc|calcio|united\s+fc|city\s+fc|1901|1907|1908|1909|1910|1899|1846|04|05|29|98)$",
+    re.IGNORECASE,
+)
+
+
+def _strip_accents(value: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", value)
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+
+
+def _expand_team_candidates(
+    primary_name: str,
+    alias_names: Sequence[str] = (),
+) -> list[str]:
+    """Generate ordered candidate team names for cross-provider reconciliation."""
+    ordered: list[str] = []
+    seen_lower: set[str] = set()
+
+    def _add(raw: str) -> None:
+        cleaned = " ".join(raw.strip().split())
+        if not cleaned:
+            return
+        key = cleaned.lower()
+        if key not in seen_lower:
+            seen_lower.add(key)
+            ordered.append(cleaned)
+
+    raw_inputs = [primary_name, *alias_names]
+    for item in raw_inputs:
+        _add(item)
+        ascii_item = _strip_accents(item)
+        _add(ascii_item)
+        stripped = _CLUB_SUFFIX_RE.sub("", _CLUB_PREFIX_RE.sub("", ascii_item)).strip()
+        _add(stripped)
+
+    # Expand via cross-source equivalents table
+    snapshot = list(ordered)
+    for item in snapshot:
+        for eq in _CROSS_SOURCE_TEAM_EQUIVALENTS.get(item, ()):
+            _add(eq)
+            _add(_strip_accents(eq))
+
+    return ordered
 
 
 @dataclass(frozen=True)
@@ -111,6 +234,7 @@ class CompetitionSummary:
     name: str
     seasons: tuple[str, ...]
     api_football_id: int | None = None
+    football_data_code: str | None = None
     country: str | None = None
     logo_url: str | None = None
     match_count: int = 0
@@ -169,10 +293,10 @@ class Match1X2Odds:
 
 @dataclass(frozen=True)
 class ScheduledFixtureRow:
-    """Upcoming or in-play fixture synced from api-football.com."""
+    """Upcoming or in-play fixture synced from a live provider."""
 
     id: int
-    api_football_fixture_id: int
+    api_football_fixture_id: int | None
     competition_code: str
     competition_name: str
     season_name: str
@@ -189,6 +313,7 @@ class ScheduledFixtureRow:
     completed_match_id: int | None
     last_synced_at: datetime
     odds_count: int = 0
+    football_data_match_id: int | None = None
 
 
 class FootballRepository:
@@ -201,6 +326,7 @@ class FootballRepository:
         name: str,
         code: str,
         api_football_id: int | None = None,
+        football_data_code: str | None = None,
         country: str | None = None,
         logo_url: str | None = None,
     ) -> Competition:
@@ -213,6 +339,11 @@ class FootballRepository:
                 raise ValueError("Competition code already belongs to another name")
             if api_football_id is not None and competition.api_football_id is None:
                 competition.api_football_id = api_football_id
+            if (
+                football_data_code is not None
+                and competition.football_data_code is None
+            ):
+                competition.football_data_code = football_data_code
             if country is not None and competition.country is None:
                 competition.country = country
             if logo_url is not None and competition.logo_url is None:
@@ -230,6 +361,7 @@ class FootballRepository:
             name=name,
             code=code,
             api_football_id=api_football_id,
+            football_data_code=football_data_code,
             country=country,
             logo_url=logo_url,
         )
@@ -350,6 +482,7 @@ class FootballRepository:
                 Competition.code,
                 Competition.name,
                 Competition.api_football_id,
+                Competition.football_data_code,
                 Competition.country,
                 Competition.logo_url,
                 Season.name.label("season_name"),
@@ -376,6 +509,7 @@ class FootballRepository:
                     "code": row.code,
                     "name": row.name,
                     "api_football_id": row.api_football_id,
+                    "football_data_code": row.football_data_code,
                     "country": row.country,
                     "logo_url": row.logo_url,
                     "seasons": [],
@@ -391,6 +525,7 @@ class FootballRepository:
                 name=str(item["name"]),
                 seasons=tuple(item["seasons"]),  # type: ignore[arg-type]
                 api_football_id=item["api_football_id"],  # type: ignore[arg-type]
+                football_data_code=item["football_data_code"],  # type: ignore[arg-type]
                 country=item["country"],  # type: ignore[arg-type]
                 logo_url=item["logo_url"],  # type: ignore[arg-type]
                 match_count=int(match_counts.get(str(item["code"]), 0)),
@@ -442,6 +577,8 @@ class FootballRepository:
         name: str,
         *,
         api_football_id: int | None = None,
+        football_data_id: int | None = None,
+        alias_names: Sequence[str] = (),
         short_code: str | None = None,
         logo_url: str | None = None,
         source: str = "csv",
@@ -451,33 +588,43 @@ class FootballRepository:
             raise ValueError("Team name must not be blank")
 
         team: Team | None = None
-        if api_football_id is not None:
+        if football_data_id is not None:
+            team = self.session.scalar(
+                select(Team).where(Team.football_data_id == football_data_id)
+            )
+
+        if team is None and api_football_id is not None:
             team = self.session.scalar(
                 select(Team).where(Team.api_football_id == api_football_id)
             )
 
-        if team is None:
-            team = self.session.scalar(select(Team).where(Team.name == cleaned_name))
+        candidates = _expand_team_candidates(cleaned_name, alias_names)
 
         if team is None:
-            alias_row = self.session.scalar(
-                select(TeamAlias).where(TeamAlias.alias == cleaned_name)
-            )
-            if alias_row is not None:
-                team = self.session.get(Team, alias_row.team_id)
-
-        if team is None:
-            equivalents = _CROSS_SOURCE_TEAM_EQUIVALENTS.get(cleaned_name, ())
-            for candidate in equivalents:
-                team = self.session.scalar(select(Team).where(Team.name == candidate))
+            for candidate in candidates:
+                team = self.session.scalar(
+                    select(Team).where(func.lower(Team.name) == candidate.lower())
+                )
                 if team is not None:
-                    self._ensure_team_alias(team.id, cleaned_name, source=source)
                     break
+
+        if team is None:
+            for candidate in candidates:
+                alias_row = self.session.scalar(
+                    select(TeamAlias).where(
+                        func.lower(TeamAlias.alias) == candidate.lower()
+                    )
+                )
+                if alias_row is not None:
+                    team = self.session.get(Team, alias_row.team_id)
+                    if team is not None:
+                        break
 
         if team is None:
             team = Team(
                 name=cleaned_name,
                 api_football_id=api_football_id,
+                football_data_id=football_data_id,
                 short_code=short_code,
                 logo_url=logo_url,
             )
@@ -486,13 +633,18 @@ class FootballRepository:
         else:
             if api_football_id is not None and team.api_football_id is None:
                 team.api_football_id = api_football_id
+            if football_data_id is not None and team.football_data_id is None:
+                team.football_data_id = football_data_id
             if short_code is not None and team.short_code is None:
                 team.short_code = short_code
             if logo_url is not None and team.logo_url is None:
                 team.logo_url = logo_url
-            if team.name != cleaned_name:
-                self._ensure_team_alias(team.id, cleaned_name, source=source)
             self.session.flush()
+
+        for raw_alias in (cleaned_name, *alias_names):
+            alias_clean = raw_alias.strip()
+            if alias_clean and alias_clean.lower() != team.name.lower():
+                self._ensure_team_alias(team.id, alias_clean, source=source)
 
         return team
 
@@ -530,9 +682,11 @@ class FootballRepository:
         away_half_time_goals: int | None,
         half_time_result: str | None,
         api_football_fixture_id: int | None = None,
+        football_data_match_id: int | None = None,
     ) -> Match:
         match = Match(
             api_football_fixture_id=api_football_fixture_id,
+            football_data_match_id=football_data_match_id,
             season_id=season_id,
             home_team_id=home_team_id,
             away_team_id=away_team_id,
@@ -568,10 +722,17 @@ class FootballRepository:
         away_half_time_goals: int | None,
         half_time_result: str | None,
         api_football_fixture_id: int | None = None,
+        football_data_match_id: int | None = None,
     ) -> tuple[Match, bool]:
         """Return an existing match or create it from a completed result."""
         match: Match | None = None
-        if api_football_fixture_id is not None:
+        if football_data_match_id is not None:
+            match = self.session.scalar(
+                select(Match).where(
+                    Match.football_data_match_id == football_data_match_id
+                )
+            )
+        if match is None and api_football_fixture_id is not None:
             match = self.session.scalar(
                 select(Match).where(
                     Match.api_football_fixture_id == api_football_fixture_id
@@ -587,11 +748,20 @@ class FootballRepository:
                 )
             )
         if match is not None:
+            updated = False
             if (
                 api_football_fixture_id is not None
                 and match.api_football_fixture_id is None
             ):
                 match.api_football_fixture_id = api_football_fixture_id
+                updated = True
+            if (
+                football_data_match_id is not None
+                and match.football_data_match_id is None
+            ):
+                match.football_data_match_id = football_data_match_id
+                updated = True
+            if updated:
                 self.session.flush()
             return match, False
 
@@ -610,6 +780,7 @@ class FootballRepository:
                 away_half_time_goals=away_half_time_goals,
                 half_time_result=half_time_result,
                 api_football_fixture_id=api_football_fixture_id,
+                football_data_match_id=football_data_match_id,
             ),
             True,
         )
@@ -735,6 +906,7 @@ class FootballRepository:
                     "seasons": list(comp.seasons),
                     "match_count": comp.match_count,
                     "api_football_id": comp.api_football_id,
+                    "football_data_code": comp.football_data_code,
                     "country": comp.country,
                     "logo_url": comp.logo_url,
                 }
@@ -1028,13 +1200,14 @@ class FootballRepository:
     def upsert_scheduled_fixture(
         self,
         *,
-        api_football_fixture_id: int,
         season_id: int,
         home_team_id: int,
         away_team_id: int,
         match_date: date,
         kickoff_time: time | None,
         status_short: str,
+        api_football_fixture_id: int | None = None,
+        football_data_match_id: int | None = None,
         referee_name: str | None = None,
         venue_name: str | None = None,
         round_name: str | None = None,
@@ -1042,14 +1215,32 @@ class FootballRepository:
         synced_at: datetime | None = None,
     ) -> ScheduledFixture:
         now = synced_at or datetime.now(UTC)
-        fixture = self.session.scalar(
-            select(ScheduledFixture).where(
-                ScheduledFixture.api_football_fixture_id == api_football_fixture_id
+        fixture: ScheduledFixture | None = None
+        if football_data_match_id is not None:
+            fixture = self.session.scalar(
+                select(ScheduledFixture).where(
+                    ScheduledFixture.football_data_match_id == football_data_match_id
+                )
             )
-        )
+        if fixture is None and api_football_fixture_id is not None:
+            fixture = self.session.scalar(
+                select(ScheduledFixture).where(
+                    ScheduledFixture.api_football_fixture_id == api_football_fixture_id
+                )
+            )
+        if fixture is None:
+            fixture = self.session.scalar(
+                select(ScheduledFixture).where(
+                    ScheduledFixture.season_id == season_id,
+                    ScheduledFixture.home_team_id == home_team_id,
+                    ScheduledFixture.away_team_id == away_team_id,
+                )
+            )
+
         if fixture is None:
             fixture = ScheduledFixture(
                 api_football_fixture_id=api_football_fixture_id,
+                football_data_match_id=football_data_match_id,
                 season_id=season_id,
                 home_team_id=home_team_id,
                 away_team_id=away_team_id,
@@ -1064,15 +1255,28 @@ class FootballRepository:
             )
             self.session.add(fixture)
         else:
+            if (
+                api_football_fixture_id is not None
+                and fixture.api_football_fixture_id is None
+            ):
+                fixture.api_football_fixture_id = api_football_fixture_id
+            if (
+                football_data_match_id is not None
+                and fixture.football_data_match_id is None
+            ):
+                fixture.football_data_match_id = football_data_match_id
             fixture.season_id = season_id
             fixture.home_team_id = home_team_id
             fixture.away_team_id = away_team_id
             fixture.match_date = match_date
             fixture.kickoff_time = kickoff_time
             fixture.status_short = status_short
-            fixture.referee_name = referee_name
-            fixture.venue_name = venue_name
-            fixture.round_name = round_name
+            if referee_name is not None:
+                fixture.referee_name = referee_name
+            if venue_name is not None:
+                fixture.venue_name = venue_name
+            if round_name is not None:
+                fixture.round_name = round_name
             if completed_match_id is not None:
                 fixture.completed_match_id = completed_match_id
             fixture.last_synced_at = now
@@ -1136,6 +1340,7 @@ class FootballRepository:
             select(
                 ScheduledFixture.id,
                 ScheduledFixture.api_football_fixture_id,
+                ScheduledFixture.football_data_match_id,
                 Competition.code.label("competition_code"),
                 Competition.name.label("competition_name"),
                 Season.name.label("season_name"),
@@ -1177,6 +1382,7 @@ class FootballRepository:
             ScheduledFixtureRow(
                 id=row.id,
                 api_football_fixture_id=row.api_football_fixture_id,
+                football_data_match_id=row.football_data_match_id,
                 competition_code=row.competition_code,
                 competition_name=row.competition_name,
                 season_name=row.season_name,
@@ -1208,6 +1414,7 @@ class FootballRepository:
                 select(
                     ScheduledFixture.id,
                     ScheduledFixture.api_football_fixture_id,
+                    ScheduledFixture.football_data_match_id,
                     Competition.code.label("competition_code"),
                     Competition.name.label("competition_name"),
                     Season.name.label("season_name"),
@@ -1262,6 +1469,7 @@ class FootballRepository:
         *,
         endpoint: str,
         status: str,
+        provider: str = "api-football",
         competition_code: str | None = None,
         season_name: str | None = None,
         requests_remaining: int | None = None,
@@ -1269,7 +1477,7 @@ class FootballRepository:
         details: dict[str, object] | None = None,
     ) -> ApiSyncLog:
         log = ApiSyncLog(
-            provider="api-football",
+            provider=provider,
             endpoint=endpoint,
             competition_code=competition_code,
             season_name=season_name,

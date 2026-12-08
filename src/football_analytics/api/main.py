@@ -27,11 +27,19 @@ from football_analytics.analytics import (
 )
 from football_analytics.db.repository import FootballRepository, Match1X2Odds
 from football_analytics.ingestion.api_football import (
-    DEFAULT_API_FOOTBALL_LEAGUES,
     ApiFootballClient,
     ApiFootballError,
     ApiFootballQuotaError,
     sync_competition_season,
+)
+from football_analytics.ingestion.live_sync import (
+    LiveSyncError,
+    LiveSyncRateLimitError,
+    get_primary_sync_provider,
+    is_api_football_configured,
+    is_football_data_configured,
+    list_supported_live_leagues,
+    sync_live_competition_season,
 )
 
 from .dependencies import get_db_session
@@ -52,6 +60,8 @@ from .schemas import (
     HalfTimePredictionSchema,
     HealthResponse,
     HistoricalMatchContextSchema,
+    LiveSyncRequest,
+    LiveSyncResponse,
     MarketSelectionSchema,
     MatchDetailResponse,
     MatchSummaryResponse,
@@ -118,10 +128,11 @@ OPENAPI_TAGS = [
         ),
     },
     {
-        "name": "Live API Sync (api-football.com)",
+        "name": "Live API Sync",
         "description": (
             "Inspect live synchronization status, supported league mappings, and "
-            "trigger fixture/odds ingestion from api-football.com (v3)."
+            "trigger fixture ingestion from football-data.org (primary) with "
+            "optional api-football.com fallback."
         ),
     },
 ]
@@ -265,7 +276,9 @@ def create_app() -> FastAPI:
             status="ok" if db_status == "connected" else "degraded",
             database=db_status,
             model_version=MODEL_ID,
-            api_football_configured=bool(os.getenv("API_FOOTBALL_KEY", "").strip()),
+            api_football_configured=is_api_football_configured(),
+            football_data_configured=is_football_data_configured(),
+            primary_sync_provider=get_primary_sync_provider(),
             timestamp=datetime.now(UTC),
         )
 
@@ -325,7 +338,9 @@ def create_app() -> FastAPI:
                 for comp in stats["competitions"]  # type: ignore[union-attr]
             ],
             active_model=get_active_model_metadata(),
-            api_football_configured=bool(os.getenv("API_FOOTBALL_KEY", "").strip()),
+            api_football_configured=is_api_football_configured(),
+            football_data_configured=is_football_data_configured(),
+            primary_sync_provider=get_primary_sync_provider(),
         )
 
     @app.get(
@@ -364,6 +379,7 @@ def create_app() -> FastAPI:
                 seasons=list(item.seasons),
                 match_count=item.match_count,
                 api_football_id=item.api_football_id,
+                football_data_code=item.football_data_code,
                 country=item.country,
                 logo_url=item.logo_url,
             )
@@ -627,6 +643,7 @@ def create_app() -> FastAPI:
             ScheduledFixtureResponse(
                 id=r.id,
                 api_football_fixture_id=r.api_football_fixture_id,
+                football_data_match_id=r.football_data_match_id,
                 competition_code=r.competition_code,
                 competition_name=r.competition_name,
                 season_name=r.season_name,
@@ -1084,36 +1101,40 @@ def create_app() -> FastAPI:
     @app.get(
         "/api/v1/sync/status",
         response_model=SyncStatusResponse,
-        tags=["Live API Sync (api-football.com)"],
+        tags=["Live API Sync"],
         summary=(
             "Get live sync configuration status, account quota, supported "
             "leagues, and audit logs"
         ),
         response_description=(
-            "Configuration status, 0-cost live quota status, supported league "
-            "mappings, and 10 most recent sync audit logs."
+            "Provider configuration status, optional API-Football quota status, "
+            "supported league mappings, and 10 most recent sync audit logs."
         ),
     )
     def get_sync_status(
         session: DbSessionDep,
     ) -> SyncStatusResponse:
-        """Inspect whether `API_FOOTBALL_KEY` is configured, check 0-cost live
-        quota via `GET /status`, list built-in league ID mappings, and view
-        recent synchronization audit logs.
+        """Inspect whether `FOOTBALL_DATA_API_KEY` (primary) and `API_FOOTBALL_KEY`
+        (fallback) are configured, check optional 0-cost API-Football quota, list
+        built-in league mappings, and view recent synchronization audit logs.
         """
         logs = FootballRepository(session).list_sync_logs(limit=10)
-        configured = bool(os.getenv("API_FOOTBALL_KEY", "").strip())
+        fd_configured = is_football_data_configured()
+        af_configured = is_api_football_configured()
         return SyncStatusResponse(
-            api_football_configured=configured,
-            account_status=_get_cached_account_status() if configured else None,
+            football_data_configured=fd_configured,
+            api_football_configured=af_configured,
+            primary_sync_provider=get_primary_sync_provider(),
+            account_status=_get_cached_account_status() if af_configured else None,
             supported_leagues=[
                 {
                     "code": spec.code,
                     "name": spec.name,
+                    "football_data_code": spec.football_data_code,
                     "api_football_id": spec.api_football_id,
                     "country": spec.country,
                 }
-                for spec in DEFAULT_API_FOOTBALL_LEAGUES.values()
+                for spec in list_supported_live_leagues()
             ],
             recent_logs=[
                 SyncLogItemSchema(
@@ -1132,9 +1153,115 @@ def create_app() -> FastAPI:
         )
 
     @app.post(
+        "/api/v1/sync",
+        response_model=LiveSyncResponse,
+        tags=["Live API Sync"],
+        summary=(
+            "Trigger live fixture synchronization (football-data.org primary, "
+            "api-football.com fallback)"
+        ),
+        response_description=(
+            "Summary of newly ingested completed matches, updated scheduled "
+            "fixtures, active provider, and remaining quota."
+        ),
+        responses={
+            400: {
+                "model": ErrorResponse,
+                "description": (
+                    "Missing provider API key, unmapped competition code, or "
+                    "upstream provider error."
+                ),
+            },
+            429: {
+                "model": ErrorResponse,
+                "description": "Provider rate limit or quota ceiling exceeded.",
+            },
+        },
+    )
+    def trigger_live_sync(
+        request: LiveSyncRequest,
+        session: DbSessionDep,
+    ) -> LiveSyncResponse:
+        """Synchronize completed matches and upcoming scheduled fixtures using
+        `football-data.org` (v4) as the primary provider, with automatic fallback
+        to `api-football.com` (v3) when `provider='auto'`.
+        """
+        try:
+            summary = sync_live_competition_season(
+                session,
+                competition_code=request.competition_code,
+                season_name=request.season_name,
+                provider=request.provider,
+                include_odds=request.include_odds,
+                include_statistics_for_new=request.include_statistics_for_new,
+                max_stats_requests=request.max_stats_requests,
+                max_odds_pages=request.max_odds_pages,
+            )
+            session.commit()
+            if summary.provider == "api-football":
+                status_cache["expires_at"] = 0.0
+        except LiveSyncRateLimitError as error:
+            session.rollback()
+            raise HTTPException(status_code=429, detail=str(error)) from error
+        except (LiveSyncError, ValueError) as error:
+            session.rollback()
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+        return LiveSyncResponse(
+            provider=summary.provider,
+            competition_code=summary.competition_code,
+            season_name=summary.season_name,
+            season_year=summary.season_year,
+            external_competition_id=summary.external_competition_id,
+            created_completed_matches=summary.created_completed_matches,
+            existing_completed_matches=summary.existing_completed_matches,
+            upserted_scheduled_fixtures=summary.upserted_scheduled_fixtures,
+            synced_odds_records=summary.synced_odds_records,
+            requests_remaining=summary.requests_remaining,
+            requests_used=summary.requests_used,
+            stats_fetched=summary.stats_fetched,
+            stats_skipped_due_to_budget=summary.stats_skipped_due_to_budget,
+            fallback_used=summary.fallback_used,
+            fallback_reason=summary.fallback_reason,
+        )
+
+    @app.post(
+        "/api/v1/sync/football-data",
+        response_model=LiveSyncResponse,
+        tags=["Live API Sync"],
+        summary="Trigger live synchronization directly from football-data.org (v4)",
+        response_description=(
+            "Summary of newly ingested completed matches and upcoming scheduled "
+            "fixtures from football-data.org."
+        ),
+        responses={
+            400: {
+                "model": ErrorResponse,
+                "description": (
+                    "Missing `FOOTBALL_DATA_API_KEY`, unmapped competition code, or "
+                    "upstream error."
+                ),
+            },
+            429: {
+                "model": ErrorResponse,
+                "description": "football-data.org per-minute rate limit exceeded.",
+            },
+        },
+    )
+    def trigger_football_data_sync(
+        request: LiveSyncRequest,
+        session: DbSessionDep,
+    ) -> LiveSyncResponse:
+        """Synchronize completed matches and upcoming scheduled fixtures strictly
+        from `football-data.org` (v4).
+        """
+        forced = request.model_copy(update={"provider": "football-data"})
+        return trigger_live_sync(forced, session)
+
+    @app.post(
         "/api/v1/sync/api-football",
         response_model=ApiFootballSyncResponse,
-        tags=["Live API Sync (api-football.com)"],
+        tags=["Live API Sync"],
         summary=(
             "Trigger live fixture, statistics, and odds synchronization from "
             "api-football.com"

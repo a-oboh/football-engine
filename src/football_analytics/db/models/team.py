@@ -21,6 +21,12 @@ class Team(Base):
         nullable=True,
     )
 
+    football_data_id: Mapped[int | None] = mapped_column(
+        Integer,
+        unique=True,
+        nullable=True,
+    )
+
     short_code: Mapped[str | None] = mapped_column(
         String(10),
         nullable=True,

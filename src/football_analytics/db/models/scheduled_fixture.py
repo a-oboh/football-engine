@@ -20,15 +20,20 @@ from ..base import Base
 
 
 class ScheduledFixture(Base):
-    """Upcoming or in-play fixture synced from api-football.com before completion."""
+    """Upcoming or in-play fixture synced from a live provider before completion."""
 
     __tablename__ = "scheduled_fixtures"
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    api_football_fixture_id: Mapped[int] = mapped_column(
+    api_football_fixture_id: Mapped[int | None] = mapped_column(
         Integer,
         unique=True,
-        nullable=False,
+        nullable=True,
+    )
+    football_data_match_id: Mapped[int | None] = mapped_column(
+        Integer,
+        unique=True,
+        nullable=True,
     )
     season_id: Mapped[int] = mapped_column(
         ForeignKey("seasons.id", ondelete="CASCADE"),

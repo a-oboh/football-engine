@@ -9,11 +9,9 @@ from pathlib import Path
 from football_analytics.analytics import predict_fixture
 from football_analytics.db.repository import FootballRepository
 from football_analytics.db.session import SessionLocal
-from football_analytics.ingestion.api_football import (
-    ApiFootballClient,
-    sync_competition_season,
-)
+from football_analytics.ingestion.api_football import ApiFootballClient
 from football_analytics.ingestion.bulk import bulk_ingest
+from football_analytics.ingestion.live_sync import sync_live_competition_season
 from football_analytics.ingestion.pipeline import ingest
 
 
@@ -36,11 +34,21 @@ def main() -> None:
 
     sync_parser = subcommands.add_parser(
         "sync-fixtures",
-        help="Sync completed matches and scheduled fixtures from api-football.com",
+        help=(
+            "Sync completed matches and scheduled fixtures "
+            "(football-data.org primary, api-football.com fallback)"
+        ),
     )
     sync_parser.add_argument("--competition-code", required=True)
     sync_parser.add_argument("--season", required=True)
+    sync_parser.add_argument(
+        "--provider",
+        choices=("auto", "football-data", "api-football"),
+        default="auto",
+        help="Live data provider (default: auto -> football-data.org with api-football fallback)",
+    )
     sync_parser.add_argument("--competition-name", default=None)
+    sync_parser.add_argument("--football-data-code", default=None)
     sync_parser.add_argument("--league-id", type=int, default=None)
     sync_parser.add_argument("--include-odds", action="store_true")
     sync_parser.add_argument("--include-stats", action="store_true")
@@ -150,14 +158,14 @@ def main() -> None:
         return
 
     if arguments.command == "sync-fixtures":
-        client = ApiFootballClient()
         with SessionLocal() as session:
-            summary = sync_competition_season(
+            summary = sync_live_competition_season(
                 session,
-                client,
                 competition_code=arguments.competition_code,
                 season_name=arguments.season,
+                provider=arguments.provider,
                 competition_name=arguments.competition_name,
+                football_data_code=arguments.football_data_code,
                 api_football_league_id=arguments.league_id,
                 include_odds=arguments.include_odds,
                 include_statistics_for_new=arguments.include_stats,
@@ -168,10 +176,11 @@ def main() -> None:
         print(
             json.dumps(
                 {
+                    "provider": summary.provider,
                     "competition_code": summary.competition_code,
                     "season_name": summary.season_name,
-                    "api_football_league_id": summary.api_football_league_id,
-                    "api_football_season_year": summary.api_football_season_year,
+                    "season_year": summary.season_year,
+                    "external_competition_id": summary.external_competition_id,
                     "created_completed_matches": summary.created_completed_matches,
                     "existing_completed_matches": summary.existing_completed_matches,
                     "upserted_scheduled_fixtures": summary.upserted_scheduled_fixtures,
@@ -180,6 +189,8 @@ def main() -> None:
                     "stats_fetched": summary.stats_fetched,
                     "stats_skipped_due_to_budget": summary.stats_skipped_due_to_budget,
                     "requests_remaining": summary.requests_remaining,
+                    "fallback_used": summary.fallback_used,
+                    "fallback_reason": summary.fallback_reason,
                 },
                 indent=2,
             )

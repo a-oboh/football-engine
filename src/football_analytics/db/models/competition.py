@@ -22,6 +22,11 @@ class Competition(Base):
         unique=True,
         nullable=True,
     )
+    football_data_code: Mapped[str | None] = mapped_column(
+        String(20),
+        unique=True,
+        nullable=True,
+    )
     country: Mapped[str | None] = mapped_column(String(60), nullable=True)
     logo_url: Mapped[str | None] = mapped_column(String(255), nullable=True)
 

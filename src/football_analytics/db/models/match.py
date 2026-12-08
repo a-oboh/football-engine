@@ -25,6 +25,12 @@ class Match(Base):
         nullable=True,
     )
 
+    football_data_match_id: Mapped[int | None] = mapped_column(
+        Integer,
+        unique=True,
+        nullable=True,
+    )
+
     season_id: Mapped[int] = mapped_column(
         ForeignKey("seasons.id"),
         nullable=False,

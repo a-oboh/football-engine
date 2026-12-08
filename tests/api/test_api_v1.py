@@ -237,7 +237,7 @@ def test_openapi_schema_generation_and_swagger_metadata() -> None:
         "Explorer",
         "Predictions",
         "Evaluations",
-        "Live API Sync (api-football.com)",
+        "Live API Sync",
     ]
 
     expected_paths = {
@@ -253,7 +253,9 @@ def test_openapi_schema_generation_and_swagger_metadata() -> None:
         "/api/v1/predictions/{slug}",
         "/api/v1/evaluations",
         "/api/v1/evaluations/{slug}",
+        "/api/v1/sync",
         "/api/v1/sync/status",
+        "/api/v1/sync/football-data",
         "/api/v1/sync/api-football",
     }
     assert set(schema["paths"].keys()) == expected_paths
