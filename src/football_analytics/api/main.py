@@ -5,11 +5,12 @@ from __future__ import annotations
 import math
 import os
 import time
+from collections import OrderedDict
 from datetime import UTC, date, datetime
 from typing import Annotated, Literal
 
 import pandas as pd
-from fastapi import Depends, FastAPI, HTTPException, Path, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Path, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -57,6 +58,9 @@ from .schemas import (
     EvaluationRequest,
     EvaluationResponse,
     ExpectedGoalsSchema,
+    FeedbackItemSchema,
+    FeedbackRequest,
+    FeedbackResponse,
     HalfTimePredictionSchema,
     HealthResponse,
     HistoricalMatchContextSchema,
@@ -82,6 +86,13 @@ from .schemas import (
     SyncStatusResponse,
     TeamsResponse,
     TeamVenueStrengthSchema,
+)
+from .security import (
+    SlidingWindowRateLimiter,
+    current_client_ip,
+    extract_client_ip,
+    get_env_int,
+    verify_admin_access,
 )
 
 MODEL_ID = "sequential-poisson-v1"
@@ -133,6 +144,13 @@ OPENAPI_TAGS = [
             "Inspect live synchronization status, supported league mappings, and "
             "trigger fixture ingestion from football-data.org (primary) with "
             "optional api-football.com fallback."
+        ),
+    },
+    {
+        "name": "Feedback",
+        "description": (
+            "Capture public beta league requests, feature ideas, and waitlist "
+            "signups."
         ),
     },
 ]
@@ -212,8 +230,69 @@ def get_active_model_metadata() -> ModelMetadataResponse:
     )
 
 
-def create_app() -> FastAPI:
+def _is_internal_details_enabled(override: bool | None = None) -> bool:
+    if override is not None:
+        return override
+    return os.getenv("SHOW_INTERNAL_DETAILS", "false").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def create_app(
+    *,
+    show_internal_details: bool | None = None,
+    admin_api_key: str | None = None,
+    evaluation_rate_limit: int | None = None,
+    prediction_rate_limit: int | None = None,
+    feedback_rate_limit: int | None = None,
+) -> FastAPI:
     """Create the FastAPI application serving /api/v1 endpoints."""
+    internal_enabled = _is_internal_details_enabled(show_internal_details)
+    eval_limiter = SlidingWindowRateLimiter(
+        max_requests=(
+            evaluation_rate_limit
+            if evaluation_rate_limit is not None
+            else get_env_int("EVALUATION_RATE_LIMIT_PER_MIN", 6)
+        ),
+        window_seconds=60.0,
+    )
+    pred_limiter = SlidingWindowRateLimiter(
+        max_requests=(
+            prediction_rate_limit
+            if prediction_rate_limit is not None
+            else get_env_int("PREDICTION_RATE_LIMIT_PER_MIN", 60)
+        ),
+        window_seconds=60.0,
+    )
+    feedback_limiter = SlidingWindowRateLimiter(
+        max_requests=(
+            feedback_rate_limit
+            if feedback_rate_limit is not None
+            else get_env_int("FEEDBACK_RATE_LIMIT_PER_MIN", 5)
+        ),
+        window_seconds=60.0,
+    )
+    evaluation_cache: OrderedDict[tuple[object, ...], dict[str, object]] = OrderedDict()
+    max_cached_evaluations = 64
+
+    def _enforce_rate_limit(
+        limiter: SlidingWindowRateLimiter,
+        action_label: str,
+    ) -> None:
+        allowed, retry_after = limiter.allow(current_client_ip.get())
+        if not allowed:
+            raise HTTPException(
+                status_code=429,
+                detail=(
+                    f"Too many {action_label} requests. "
+                    f"Please wait {retry_after}s and try again."
+                ),
+                headers={"Retry-After": str(retry_after)},
+            )
+
     app = FastAPI(
         title="Football Engine Lab API",
         version="1.0.0",
@@ -225,13 +304,12 @@ def create_app() -> FastAPI:
             "REST API (`/api/v1`) for exploring historical football match data, "
             "generating explainable **Sequential Independent Poisson** predictions, "
             "running chronological walk-forward backtests against bookmaker "
-            "benchmarks, and synchronizing live fixtures and odds from "
-            "`api-football.com`."
+            "benchmarks, and synchronizing live fixtures."
         ),
         openapi_tags=OPENAPI_TAGS,
-        docs_url="/docs",
-        redoc_url="/redoc",
-        openapi_url="/openapi.json",
+        docs_url="/docs" if internal_enabled else None,
+        redoc_url="/redoc" if internal_enabled else None,
+        openapi_url="/openapi.json" if internal_enabled else None,
     )
 
     cors_origins_env = os.getenv("CORS_ORIGINS", "")
@@ -255,6 +333,14 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.middleware("http")
+    async def attach_client_ip_context(request: Request, call_next):
+        token = current_client_ip.set(extract_client_ip(request))
+        try:
+            return await call_next(request)
+        finally:
+            current_client_ip.reset(token)
 
     @app.get(
         "/api/v1/health",
@@ -707,6 +793,7 @@ def create_app() -> FastAPI:
         - **`upcoming` mode**: Forecasts a scheduled fixture (`fixture_id`) and
           attaches pre-match bookmaker 1X2 odds when available.
         """
+        _enforce_rate_limit(pred_limiter, "prediction")
         if request.model_version != MODEL_ID:
             raise HTTPException(
                 status_code=400,
@@ -891,6 +978,46 @@ def create_app() -> FastAPI:
             )
 
         repo = FootballRepository(session)
+        all_seasons = list(request.warmup_seasons) + list(request.evaluation_seasons)
+        snapshot_hash = repo.compute_data_snapshot_hash(
+            competition_code=request.competition_code,
+            season_names=all_seasons,
+        )
+        cache_key = (
+            MODEL_ID,
+            request.competition_code,
+            tuple(request.warmup_seasons),
+            tuple(request.evaluation_seasons),
+            request.max_goals,
+            snapshot_hash,
+        )
+
+        # 1. Fast in-memory cache hit (avoids re-running heavy backtests under traffic)
+        cached_payload = evaluation_cache.get(cache_key)
+        if cached_payload is not None:
+            evaluation_cache.move_to_end(cache_key)
+            return EvaluationResponse.model_validate(cached_payload)
+
+        # 2. Persistent DB snapshot hit for default public grid (survives restarts)
+        if request.max_goals == 8:
+            existing_saved = repo.find_saved_evaluation_by_signature(
+                model_version=MODEL_ID,
+                competition_code=request.competition_code,
+                warmup_seasons=request.warmup_seasons,
+                evaluation_seasons=request.evaluation_seasons,
+                data_snapshot_hash=snapshot_hash,
+            )
+            if existing_saved is not None:
+                persisted_payload = dict(existing_saved.payload)
+                persisted_payload["slug"] = existing_saved.slug
+                evaluation_cache[cache_key] = persisted_payload
+                if len(evaluation_cache) > max_cached_evaluations:
+                    evaluation_cache.popitem(last=False)
+                return EvaluationResponse.model_validate(persisted_payload)
+
+        # 3. Cache miss: enforce strict per-IP heavy-compute rate limit
+        _enforce_rate_limit(eval_limiter, "evaluation")
+
         try:
             experiment = run_poisson_experiment(
                 repo,
@@ -978,11 +1105,6 @@ def create_app() -> FastAPI:
                 )
             )
 
-        all_seasons = list(request.warmup_seasons) + list(request.evaluation_seasons)
-        snapshot_hash = repo.compute_data_snapshot_hash(
-            competition_code=request.competition_code,
-            season_names=all_seasons,
-        )
         now = datetime.now(UTC)
 
         eval_response = EvaluationResponse(
@@ -1031,6 +1153,10 @@ def create_app() -> FastAPI:
             )
             session.commit()
             eval_response.slug = saved.slug
+
+        evaluation_cache[cache_key] = eval_response.model_dump(mode="json")
+        if len(evaluation_cache) > max_cached_evaluations:
+            evaluation_cache.popitem(last=False)
 
         return eval_response
 
@@ -1098,6 +1224,19 @@ def create_app() -> FastAPI:
         status_cache["expires_at"] = now + 60.0
         return parsed
 
+    def _require_admin_access(
+        x_admin_key: str | None = None,
+        authorization: str | None = None,
+    ) -> None:
+        verify_admin_access(
+            internal_details_enabled=_is_internal_details_enabled(
+                show_internal_details
+            ),
+            x_admin_key=x_admin_key,
+            authorization=authorization,
+            configured_admin_key=admin_api_key,
+        )
+
     @app.get(
         "/api/v1/sync/status",
         response_model=SyncStatusResponse,
@@ -1113,11 +1252,14 @@ def create_app() -> FastAPI:
     )
     def get_sync_status(
         session: DbSessionDep,
+        x_admin_key: Annotated[str | None, Header(alias="X-Admin-Key")] = None,
+        authorization: Annotated[str | None, Header()] = None,
     ) -> SyncStatusResponse:
         """Inspect whether `FOOTBALL_DATA_API_KEY` (primary) and `API_FOOTBALL_KEY`
         (fallback) are configured, check optional 0-cost API-Football quota, list
         built-in league mappings, and view recent synchronization audit logs.
         """
+        _require_admin_access(x_admin_key=x_admin_key, authorization=authorization)
         logs = FootballRepository(session).list_sync_logs(limit=10)
         fd_configured = is_football_data_configured()
         af_configured = is_api_football_configured()
@@ -1181,11 +1323,14 @@ def create_app() -> FastAPI:
     def trigger_live_sync(
         request: LiveSyncRequest,
         session: DbSessionDep,
+        x_admin_key: Annotated[str | None, Header(alias="X-Admin-Key")] = None,
+        authorization: Annotated[str | None, Header()] = None,
     ) -> LiveSyncResponse:
         """Synchronize completed matches and upcoming scheduled fixtures using
         `football-data.org` (v4) as the primary provider, with automatic fallback
         to `api-football.com` (v3) when `provider='auto'`.
         """
+        _require_admin_access(x_admin_key=x_admin_key, authorization=authorization)
         try:
             summary = sync_live_competition_season(
                 session,
@@ -1251,12 +1396,19 @@ def create_app() -> FastAPI:
     def trigger_football_data_sync(
         request: LiveSyncRequest,
         session: DbSessionDep,
+        x_admin_key: Annotated[str | None, Header(alias="X-Admin-Key")] = None,
+        authorization: Annotated[str | None, Header()] = None,
     ) -> LiveSyncResponse:
         """Synchronize completed matches and upcoming scheduled fixtures strictly
         from `football-data.org` (v4).
         """
         forced = request.model_copy(update={"provider": "football-data"})
-        return trigger_live_sync(forced, session)
+        return trigger_live_sync(
+            forced,
+            session,
+            x_admin_key=x_admin_key,
+            authorization=authorization,
+        )
 
     @app.post(
         "/api/v1/sync/api-football",
@@ -1290,11 +1442,14 @@ def create_app() -> FastAPI:
     def trigger_api_football_sync(
         request: ApiFootballSyncRequest,
         session: DbSessionDep,
+        x_admin_key: Annotated[str | None, Header(alias="X-Admin-Key")] = None,
+        authorization: Annotated[str | None, Header()] = None,
     ) -> ApiFootballSyncResponse:
         """Synchronize completed matches (`FT`), upcoming scheduled fixtures
         (`NS`/`TBD`), and optional match statistics or pre-match bookmaker
         1X2 odds from `api-football.com` (v3).
         """
+        _require_admin_access(x_admin_key=x_admin_key, authorization=authorization)
         try:
             client = ApiFootballClient()
             summary = sync_competition_season(
@@ -1330,6 +1485,70 @@ def create_app() -> FastAPI:
             stats_fetched=summary.stats_fetched,
             stats_skipped_due_to_budget=summary.stats_skipped_due_to_budget,
         )
+
+    @app.post(
+        "/api/v1/feedback",
+        response_model=FeedbackResponse,
+        tags=["Feedback"],
+        summary="Submit a beta league request, feature idea, or waitlist signup",
+        response_description="Confirmation that the feedback was persisted.",
+        responses={
+            429: {
+                "model": ErrorResponse,
+                "description": "Per-IP feedback submission rate limit exceeded.",
+            }
+        },
+    )
+    def submit_feedback(
+        request: FeedbackRequest,
+        session: DbSessionDep,
+    ) -> FeedbackResponse:
+        """Persist a public beta user's league request, model/feature idea,
+        bug report, or waitlist email (rate-limited per IP).
+        """
+        _enforce_rate_limit(feedback_limiter, "feedback")
+        record = FootballRepository(session).create_feedback_submission(
+            category=request.category,
+            email=request.email,
+            message=request.message,
+            page_path=request.page_path,
+        )
+        session.commit()
+        return FeedbackResponse(
+            id=record.id,
+            status="received",
+            message="Thanks! Your request has been saved for the beta roadmap.",
+        )
+
+    @app.get(
+        "/api/v1/feedback",
+        response_model=list[FeedbackItemSchema],
+        tags=["Feedback"],
+        summary="List submitted beta feedback and waitlist requests (admin only)",
+        response_description="Most recent feedback and waitlist submissions.",
+    )
+    def list_feedback(
+        session: DbSessionDep,
+        limit: Annotated[int, Query(ge=1, le=200)] = 50,
+        x_admin_key: Annotated[str | None, Header(alias="X-Admin-Key")] = None,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> list[FeedbackItemSchema]:
+        """Inspect beta league requests, feature ideas, and waitlist emails
+        (admin-only endpoint).
+        """
+        _require_admin_access(x_admin_key=x_admin_key, authorization=authorization)
+        rows = FootballRepository(session).list_feedback_submissions(limit=limit)
+        return [
+            FeedbackItemSchema(
+                id=row.id,
+                category=row.category,
+                email=row.email,
+                message=row.message,
+                page_path=row.page_path,
+                created_at=row.created_at,
+            )
+            for row in rows
+        ]
 
     return app
 

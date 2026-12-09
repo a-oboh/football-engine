@@ -238,6 +238,7 @@ def test_openapi_schema_generation_and_swagger_metadata() -> None:
         "Predictions",
         "Evaluations",
         "Live API Sync",
+        "Feedback",
     ]
 
     expected_paths = {
@@ -257,6 +258,7 @@ def test_openapi_schema_generation_and_swagger_metadata() -> None:
         "/api/v1/sync/status",
         "/api/v1/sync/football-data",
         "/api/v1/sync/api-football",
+        "/api/v1/feedback",
     }
     assert set(schema["paths"].keys()) == expected_paths
 
@@ -274,3 +276,138 @@ def test_openapi_schema_generation_and_swagger_metadata() -> None:
     assert "EvaluationRequest" in components
     assert "EvaluationResponse" in components
     assert "ErrorResponse" in components
+
+
+def test_internal_details_gate_hides_docs_and_blocks_sync_in_public_mode(
+    session: Session,
+) -> None:
+    from fastapi import HTTPException
+
+    public_app = create_app(show_internal_details=False)
+    assert public_app.docs_url is None
+    assert public_app.redoc_url is None
+    assert public_app.openapi_url is None
+
+    sync_status_public = _find_endpoint(public_app, "/api/v1/sync/status", "GET")
+    with pytest.raises(HTTPException) as exc_info:
+        sync_status_public(session=session)
+    assert exc_info.value.status_code == 403
+
+    dev_app = create_app(show_internal_details=True)
+    assert dev_app.docs_url == "/docs"
+    assert dev_app.redoc_url == "/redoc"
+    assert dev_app.openapi_url == "/openapi.json"
+
+    sync_status_dev = _find_endpoint(dev_app, "/api/v1/sync/status", "GET")
+    status_resp = sync_status_dev(session=session)
+    assert len(status_resp.supported_leagues) > 0
+
+
+def test_admin_api_key_auth_allows_cron_even_in_public_mode(
+    session: Session,
+) -> None:
+    from fastapi import HTTPException
+
+    app = create_app(show_internal_details=False, admin_api_key="top-secret-cron-key")
+    sync_status = _find_endpoint(app, "/api/v1/sync/status", "GET")
+
+    # Missing or wrong key -> 403
+    with pytest.raises(HTTPException) as exc1:
+        sync_status(session=session)
+    assert exc1.value.status_code == 403
+
+    with pytest.raises(HTTPException) as exc2:
+        sync_status(session=session, x_admin_key="wrong-key")
+    assert exc2.value.status_code == 403
+
+    # Valid X-Admin-Key -> allowed
+    ok1 = sync_status(session=session, x_admin_key="top-secret-cron-key")
+    assert len(ok1.supported_leagues) > 0
+
+    # Valid Authorization: Bearer -> allowed
+    ok2 = sync_status(session=session, authorization="Bearer top-secret-cron-key")
+    assert len(ok2.supported_leagues) > 0
+
+
+def test_evaluation_caching_and_rate_limiting(session: Session) -> None:
+    from fastapi import HTTPException
+
+    app = create_app(evaluation_rate_limit=1)
+    create_eval_fn = _find_endpoint(app, "/api/v1/evaluations", "POST")
+
+    req_a = EvaluationRequest(
+        competition_code="EPL",
+        warmup_seasons=["2024-25"],
+        evaluation_seasons=["2025-26"],
+        max_goals=8,
+        save_snapshot=True,
+    )
+    first = create_eval_fn(request=req_a, session=session)
+    assert first.slug is not None
+
+    # Repeat identical request hits cache and does NOT trigger rate limit
+    second = create_eval_fn(request=req_a, session=session)
+    assert second.slug == first.slug
+    assert second.model_metrics.log_loss == pytest.approx(first.model_metrics.log_loss)
+
+    # Distinct uncached request (max_goals=10) hits the 1/min compute rate limit -> 429
+    req_b = EvaluationRequest(
+        competition_code="EPL",
+        warmup_seasons=["2024-25"],
+        evaluation_seasons=["2025-26"],
+        max_goals=10,
+        save_snapshot=False,
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        create_eval_fn(request=req_b, session=session)
+    assert exc_info.value.status_code == 429
+    assert exc_info.value.headers is not None
+    assert "Retry-After" in exc_info.value.headers
+
+
+def test_feedback_submission_rate_limit_and_admin_listing(session: Session) -> None:
+    from fastapi import HTTPException
+
+    from football_analytics.api.schemas import FeedbackRequest
+
+    app = create_app(
+        show_internal_details=False,
+        admin_api_key="beta-admin",
+        feedback_rate_limit=1,
+    )
+    submit_fn = _find_endpoint(app, "/api/v1/feedback", "POST")
+    list_fn = _find_endpoint(app, "/api/v1/feedback", "GET")
+
+    res = submit_fn(
+        request=FeedbackRequest(
+            category="league_request",
+            email="tester@example.com",
+            message="Please add Eredivisie!",
+            page_path="/predict",
+        ),
+        session=session,
+    )
+    assert res.status == "received"
+    assert res.id > 0
+
+    # Second submission from same IP within 1 minute hits rate limit
+    with pytest.raises(HTTPException) as rl_exc:
+        submit_fn(
+            request=FeedbackRequest(
+                category="feature_request",
+                message="Another request too quickly",
+            ),
+            session=session,
+        )
+    assert rl_exc.value.status_code == 429
+
+    # Listing feedback requires admin auth
+    with pytest.raises(HTTPException) as auth_exc:
+        list_fn(session=session)
+    assert auth_exc.value.status_code == 403
+
+    items = list_fn(session=session, x_admin_key="beta-admin")
+    assert len(items) == 1
+    assert items[0].category == "league_request"
+    assert items[0].email == "tester@example.com"
+    assert items[0].message == "Please add Eredivisie!"

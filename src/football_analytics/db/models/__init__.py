@@ -1,6 +1,7 @@
 from .bookmaker import Bookmaker
 from .competition import Competition
 from .experiment_snapshot import SavedEvaluation, SavedPrediction
+from .feedback import FeedbackSubmission
 from .match import Match
 from .match_statistics import MatchStatistics
 from .odds import Odds
@@ -25,4 +26,5 @@ __all__ = [
     "ApiSyncLog",
     "SavedPrediction",
     "SavedEvaluation",
+    "FeedbackSubmission",
 ]

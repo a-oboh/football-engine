@@ -16,6 +16,7 @@ from .models import (
     ApiSyncLog,
     Bookmaker,
     Competition,
+    FeedbackSubmission,
     FixtureOdds,
     Match,
     MatchStatistics,
@@ -1601,6 +1602,68 @@ class FootballRepository:
     def get_saved_evaluation(self, slug: str) -> SavedEvaluation | None:
         return self.session.scalar(
             select(SavedEvaluation).where(SavedEvaluation.slug == slug)
+        )
+
+    def find_saved_evaluation_by_signature(
+        self,
+        *,
+        model_version: str,
+        competition_code: str,
+        warmup_seasons: Sequence[str],
+        evaluation_seasons: Sequence[str],
+        data_snapshot_hash: str,
+    ) -> SavedEvaluation | None:
+        """Return the latest matching completed evaluation snapshot for cache reuse."""
+        candidates = self.session.scalars(
+            select(SavedEvaluation)
+            .where(
+                SavedEvaluation.status == "completed",
+                SavedEvaluation.model_version == model_version,
+                SavedEvaluation.competition_code == competition_code,
+                SavedEvaluation.data_snapshot_hash == data_snapshot_hash,
+            )
+            .order_by(SavedEvaluation.created_at.desc(), SavedEvaluation.id.desc())
+            .limit(20)
+        ).all()
+        target_warmup = list(warmup_seasons)
+        target_eval = list(evaluation_seasons)
+        for row in candidates:
+            if (
+                list(row.warmup_seasons) == target_warmup
+                and list(row.evaluation_seasons) == target_eval
+            ):
+                return row
+        return None
+
+    def create_feedback_submission(
+        self,
+        *,
+        category: str,
+        message: str,
+        email: str | None = None,
+        page_path: str | None = None,
+    ) -> FeedbackSubmission:
+        record = FeedbackSubmission(
+            category=category.strip(),
+            email=email.strip() if email and email.strip() else None,
+            message=message.strip(),
+            page_path=page_path.strip()[:200] if page_path and page_path.strip() else None,
+            created_at=datetime.now(UTC),
+        )
+        self.session.add(record)
+        self.session.flush()
+        return record
+
+    def list_feedback_submissions(self, *, limit: int = 50) -> list[FeedbackSubmission]:
+        return list(
+            self.session.scalars(
+                select(FeedbackSubmission)
+                .order_by(
+                    FeedbackSubmission.created_at.desc(),
+                    FeedbackSubmission.id.desc(),
+                )
+                .limit(limit)
+            )
         )
 
     def list_saved_evaluations(
