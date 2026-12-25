@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 from football_analytics.analytics import predict_fixture
@@ -11,8 +12,10 @@ from football_analytics.db.repository import FootballRepository
 from football_analytics.db.session import SessionLocal
 from football_analytics.ingestion.api_football import ApiFootballClient
 from football_analytics.ingestion.bulk import bulk_ingest
+from football_analytics.ingestion.csv_sync import download_and_ingest_latest_csvs
 from football_analytics.ingestion.live_sync import sync_live_competition_season
 from football_analytics.ingestion.pipeline import ingest
+from football_analytics.ingestion.scheduler import sync_all_live_leagues
 
 
 def main() -> None:
@@ -63,6 +66,72 @@ def main() -> None:
         type=int,
         default=2,
         help="Maximum /odds pages per sync (default: 2)",
+    )
+
+    sync_csvs_parser = subcommands.add_parser(
+        "sync-csvs",
+        help="Download latest season CSV files from football-data.co.uk and ingest",
+    )
+    sync_csvs_parser.add_argument(
+        "--league",
+        action="append",
+        dest="leagues",
+        default=None,
+        help="Repeat for specific league codes (defaults to LIVE_SYNC_LEAGUES or all)",
+    )
+    sync_csvs_parser.add_argument(
+        "--season",
+        default=None,
+        help="Season name e.g. 2026-27 (defaults to LIVE_SYNC_SEASON or current season)",
+    )
+    sync_csvs_parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=None,
+        help="Root directory for league CSVs (defaults to CSV_DATA_DIR or src/data/raw)",
+    )
+    sync_csvs_parser.add_argument(
+        "--download-only",
+        action="store_true",
+        help="Download CSVs to disk without running DB ingestion",
+    )
+    sync_csvs_parser.add_argument(
+        "--force-ingest",
+        action="store_true",
+        help="Ingest downloaded CSVs even when file content hash is unchanged",
+    )
+
+    sync_all_parser = subcommands.add_parser(
+        "sync-all",
+        help="Sync completed matches and upcoming fixtures across all configured leagues",
+    )
+    sync_all_parser.add_argument(
+        "--league",
+        action="append",
+        dest="leagues",
+        default=None,
+        help="Repeat for specific league codes (defaults to LIVE_SYNC_LEAGUES or all)",
+    )
+    sync_all_parser.add_argument(
+        "--season",
+        default=None,
+        help="Season name e.g. 2026-27 (defaults to LIVE_SYNC_SEASON or current season)",
+    )
+    sync_all_parser.add_argument(
+        "--provider",
+        choices=("auto", "football-data", "api-football"),
+        default="auto",
+        help="Live API provider (default: auto -> football-data.org with fallback)",
+    )
+    sync_all_parser.add_argument("--include-odds", action="store_true")
+    sync_all_parser.add_argument("--include-stats", action="store_true")
+    sync_all_parser.add_argument("--max-stats-requests", type=int, default=5)
+    sync_all_parser.add_argument("--max-odds-pages", type=int, default=2)
+    sync_all_parser.add_argument(
+        "--pace-seconds",
+        type=float,
+        default=1.5,
+        help="Delay between league API requests to stay under rate limits (default: 1.5s)",
     )
 
     subcommands.add_parser(
@@ -195,6 +264,101 @@ def main() -> None:
                 indent=2,
             )
         )
+        return
+
+    if arguments.command == "sync-csvs":
+        summary = download_and_ingest_latest_csvs(
+            leagues=arguments.leagues,
+            season_name=arguments.season,
+            data_dir=arguments.data_dir,
+            ingest_after_download=not arguments.download_only,
+            force_ingest_unchanged=arguments.force_ingest,
+        )
+        print(
+            json.dumps(
+                {
+                    "season_name": summary.season_name,
+                    "started_at": summary.started_at.isoformat(),
+                    "completed_at": summary.completed_at.isoformat(),
+                    "leagues_attempted": summary.leagues_attempted,
+                    "leagues_succeeded": summary.leagues_succeeded,
+                    "leagues_failed": summary.leagues_failed,
+                    "total_created_matches": summary.total_created_matches,
+                    "total_existing_matches": summary.total_existing_matches,
+                    "results": [
+                        {
+                            "competition_code": item.competition_code,
+                            "competition_name": item.competition_name,
+                            "source_url": item.source_url,
+                            "file_path": item.file_path,
+                            "status": item.status,
+                            "changed": item.changed,
+                            "downloaded_bytes": item.downloaded_bytes,
+                            "created_matches": item.created_matches,
+                            "existing_matches": item.existing_matches,
+                            "error": item.error,
+                        }
+                        for item in summary.results
+                    ],
+                },
+                indent=2,
+            )
+        )
+        if summary.leagues_attempted > 0 and summary.leagues_succeeded == 0:
+            sys.exit(1)
+        return
+
+    if arguments.command == "sync-all":
+        summary = sync_all_live_leagues(
+            leagues=arguments.leagues,
+            season_name=arguments.season,
+            provider=arguments.provider,
+            include_odds=arguments.include_odds,
+            include_statistics_for_new=arguments.include_stats,
+            max_stats_requests=arguments.max_stats_requests,
+            max_odds_pages=arguments.max_odds_pages,
+            pace_seconds=arguments.pace_seconds,
+        )
+        print(
+            json.dumps(
+                {
+                    "season_name": summary.season_name,
+                    "provider_requested": summary.provider_requested,
+                    "started_at": summary.started_at.isoformat(),
+                    "completed_at": summary.completed_at.isoformat(),
+                    "leagues_attempted": summary.leagues_attempted,
+                    "leagues_succeeded": summary.leagues_succeeded,
+                    "leagues_failed": summary.leagues_failed,
+                    "total_created_matches": summary.total_created_matches,
+                    "total_upserted_scheduled_fixtures": (
+                        summary.total_upserted_scheduled_fixtures
+                    ),
+                    "results": [
+                        {
+                            "competition_code": item.competition_code,
+                            "status": item.status,
+                            "provider": item.provider,
+                            "created_completed_matches": item.created_completed_matches,
+                            "existing_completed_matches": (
+                                item.existing_completed_matches
+                            ),
+                            "upserted_scheduled_fixtures": (
+                                item.upserted_scheduled_fixtures
+                            ),
+                            "synced_odds_records": item.synced_odds_records,
+                            "requests_used": item.requests_used,
+                            "requests_remaining": item.requests_remaining,
+                            "fallback_used": item.fallback_used,
+                            "error": item.error,
+                        }
+                        for item in summary.results
+                    ],
+                },
+                indent=2,
+            )
+        )
+        if summary.leagues_attempted > 0 and summary.leagues_succeeded == 0:
+            sys.exit(1)
         return
 
     if arguments.command == "serve":

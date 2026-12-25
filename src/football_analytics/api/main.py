@@ -6,12 +6,24 @@ import math
 import os
 import time
 from collections import OrderedDict
+from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime
 from typing import Annotated, Literal
 
 import pandas as pd
-from fastapi import Depends, FastAPI, Header, HTTPException, Path, Query, Request
+from fastapi import (
+    Cookie,
+    Depends,
+    FastAPI,
+    Header,
+    HTTPException,
+    Path,
+    Query,
+    Request,
+    Response,
+)
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import RedirectResponse
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -33,6 +45,7 @@ from football_analytics.ingestion.api_football import (
     ApiFootballQuotaError,
     sync_competition_season,
 )
+from football_analytics.ingestion.csv_sync import download_and_ingest_latest_csvs
 from football_analytics.ingestion.live_sync import (
     LiveSyncError,
     LiveSyncRateLimitError,
@@ -42,17 +55,74 @@ from football_analytics.ingestion.live_sync import (
     list_supported_live_leagues,
     sync_live_competition_season,
 )
+from football_analytics.ingestion.scheduler import (
+    BackgroundSyncScheduler,
+    sync_all_live_leagues,
+)
+from football_analytics.users import (
+    AUTH_COOKIE_NAME,
+    GOOGLE_STATE_COOKIE_NAME,
+    AllocationExceededError,
+    AuthError,
+    BillingConfigError,
+    BillingError,
+    BillingUncertainError,
+    DuplicateEmailError,
+    DuplicateUsernameError,
+    GoogleAuthDisabledError,
+    InvalidCredentialsError,
+    InvalidUsernameError,
+    InvalidWebhookSignatureError,
+    authenticate_email_user,
+    build_google_authorize_url,
+    check_username_availability,
+    consume_user_allocation,
+    create_billing_portal_session,
+    create_oauth_state_token,
+    create_user_session,
+    exchange_google_code_and_upsert_user,
+    get_auth_cookie_secure,
+    get_auth_secret_key,
+    get_configured_plans,
+    get_free_daily_evaluations_limit,
+    get_free_daily_predictions_limit,
+    get_frontend_url,
+    get_user_daily_usage_snapshot,
+    get_user_latest_subscription,
+    has_pro_access,
+    is_auth_enforced,
+    is_bachs_configured,
+    is_google_auth_enabled,
+    needs_payment_update,
+    process_bachs_webhook,
+    register_email_user,
+    resolve_session_user,
+    revoke_user_session,
+    start_subscription_checkout,
+    verify_oauth_state_token,
+)
 
 from .dependencies import get_db_session
 from .schemas import (
     ApiFootballAccountStatusSchema,
     ApiFootballSyncRequest,
     ApiFootballSyncResponse,
+    AuthSessionResponse,
+    BatchApiSyncRequest,
+    BatchApiSyncResponse,
+    BatchCsvSyncRequest,
+    BatchCsvSyncResponse,
     BettingMarketsSchema,
+    BillingPlanSchema,
+    BillingPlansResponse,
+    BillingStatusResponse,
     Bookmaker1X2ComparisonSchema,
     BookmakerEvaluationBenchmarkSchema,
     CalibrationBinSchema,
+    CheckoutSessionRequest,
+    CheckoutSessionResponse,
     CompetitionItemResponse,
+    DailyUsageSchema,
     ErrorResponse,
     EvaluatedMatchPredictionSchema,
     EvaluationRequest,
@@ -64,8 +134,12 @@ from .schemas import (
     HalfTimePredictionSchema,
     HealthResponse,
     HistoricalMatchContextSchema,
+    LeagueApiSyncItemSchema,
+    LeagueCsvSyncItemSchema,
     LiveSyncRequest,
     LiveSyncResponse,
+    LoginRequest,
+    LogoutResponse,
     MarketSelectionSchema,
     MatchDetailResponse,
     MatchSummaryResponse,
@@ -76,16 +150,22 @@ from .schemas import (
     OutcomeProbabilitiesSchema,
     OverviewResponse,
     PaginatedMatchesResponse,
+    PortalSessionResponse,
     PredictedScoreSchema,
     PredictionRequest,
     PredictionResponse,
+    RegisterRequest,
     ScheduledFixtureResponse,
     ScoreMatrixSchema,
     SeasonMetricsItemSchema,
+    SubscriptionSummarySchema,
     SyncLogItemSchema,
     SyncStatusResponse,
     TeamsResponse,
     TeamVenueStrengthSchema,
+    UsernameAvailabilityResponse,
+    UserProfileSchema,
+    WebhookAckResponse,
 )
 from .security import (
     SlidingWindowRateLimiter,
@@ -151,6 +231,20 @@ OPENAPI_TAGS = [
         "description": (
             "Capture public beta league requests, feature ideas, and waitlist "
             "signups."
+        ),
+    },
+    {
+        "name": "Authentication",
+        "description": (
+            "User registration, email/password login, session management, and "
+            "gated Google OAuth 2.0."
+        ),
+    },
+    {
+        "name": "Billing",
+        "description": (
+            "Subscription plans, Bachs hosted checkout, Customer Portal, and "
+            "verified webhook fulfillment."
         ),
     },
 ]
@@ -248,9 +342,23 @@ def create_app(
     evaluation_rate_limit: int | None = None,
     prediction_rate_limit: int | None = None,
     feedback_rate_limit: int | None = None,
+    auth_enforced: bool | None = None,
+    auth_secret_key: str | None = None,
+    auth_cookie_secure: bool | None = None,
+    free_daily_predictions_limit: int | None = None,
+    free_daily_evaluations_limit: int | None = None,
+    auth_rate_limit: int | None = None,
+    bachs_client: object | None = None,
+    bachs_webhook_secret: str | None = None,
+    enable_background_scheduler: bool | None = None,
 ) -> FastAPI:
     """Create the FastAPI application serving /api/v1 endpoints."""
     internal_enabled = _is_internal_details_enabled(show_internal_details)
+    enforced_auth = is_auth_enforced(auth_enforced)
+    resolved_auth_secret = get_auth_secret_key(auth_secret_key)
+    cookie_secure = get_auth_cookie_secure(auth_cookie_secure)
+    free_pred_limit = get_free_daily_predictions_limit(free_daily_predictions_limit)
+    free_eval_limit = get_free_daily_evaluations_limit(free_daily_evaluations_limit)
     eval_limiter = SlidingWindowRateLimiter(
         max_requests=(
             evaluation_rate_limit
@@ -275,8 +383,191 @@ def create_app(
         ),
         window_seconds=60.0,
     )
+    auth_limiter = SlidingWindowRateLimiter(
+        max_requests=(
+            auth_rate_limit
+            if auth_rate_limit is not None
+            else get_env_int("AUTH_RATE_LIMIT_PER_MIN", 20)
+        ),
+        window_seconds=60.0,
+    )
     evaluation_cache: OrderedDict[tuple[object, ...], dict[str, object]] = OrderedDict()
     max_cached_evaluations = 64
+
+    def _set_session_cookie(response: Response, raw_token: str) -> None:
+        response.set_cookie(
+            key=AUTH_COOKIE_NAME,
+            value=raw_token,
+            httponly=True,
+            secure=cookie_secure,
+            samesite="lax",
+            max_age=30 * 24 * 60 * 60,
+            path="/",
+        )
+
+    def _clear_session_cookie(response: Response) -> None:
+        response.delete_cookie(
+            key=AUTH_COOKIE_NAME,
+            path="/",
+            httponly=True,
+            secure=cookie_secure,
+            samesite="lax",
+        )
+
+    def _serialize_subscription(sub) -> SubscriptionSummarySchema | None:
+        if sub is None:
+            return None
+        return SubscriptionSummarySchema(
+            subscription_id=sub.bachs_subscription_id,
+            plan_code=sub.plan_code,
+            product_id=sub.bachs_product_id,
+            status=sub.status,
+            currency=sub.currency,
+            amount=sub.amount,
+            billing_interval=sub.billing_interval,
+            billing_frequency=sub.billing_frequency,
+            current_period_start=sub.current_period_start,
+            current_period_end=sub.current_period_end,
+            next_billed_at=sub.next_billed_at,
+            trial_end=sub.trial_end,
+            cancel_at_period_end=sub.cancel_at_period_end,
+            canceled_at=sub.canceled_at,
+            last_payment_failed_at=sub.last_payment_failed_at,
+        )
+
+    def _build_auth_session_response(
+        session: Session,
+        user,
+    ) -> AuthSessionResponse:
+        if user is None:
+            return AuthSessionResponse(
+                authenticated=False,
+                user=None,
+                subscription=None,
+                usage=None,
+                needs_payment_update=False,
+                can_open_portal=False,
+                auth_enforced=enforced_auth,
+                google_auth_enabled=is_google_auth_enabled(),
+                billing_configured=is_bachs_configured(),
+                free_daily_predictions_limit=free_pred_limit,
+                free_daily_evaluations_limit=free_eval_limit,
+            )
+        sub = get_user_latest_subscription(session, user.id)
+        pro = has_pro_access(sub)
+        usage_snap = get_user_daily_usage_snapshot(
+            session,
+            user,
+            has_pro_access=pro,
+            predictions_limit=free_pred_limit,
+            evaluations_limit=free_eval_limit,
+        )
+        can_portal = bool(
+            user.bachs_customer_id
+            or (sub is not None and sub.bachs_customer_id)
+        )
+        return AuthSessionResponse(
+            authenticated=True,
+            user=UserProfileSchema(
+                id=user.id,
+                username=user.username,
+                email=user.email,
+                name=user.name,
+                role=user.role,
+                tier="pro" if pro else "free",
+                has_pro_access=pro,
+                has_google_linked=bool(user.google_sub),
+                created_at=user.created_at,
+            ),
+            subscription=_serialize_subscription(sub),
+            usage=DailyUsageSchema(
+                usage_date=usage_snap.usage_date,
+                resets_at=usage_snap.resets_at,
+                unlimited=usage_snap.unlimited,
+                predictions_used=usage_snap.predictions_used,
+                predictions_limit=usage_snap.predictions_limit,
+                predictions_remaining=usage_snap.predictions_remaining,
+                evaluations_used=usage_snap.evaluations_used,
+                evaluations_limit=usage_snap.evaluations_limit,
+                evaluations_remaining=usage_snap.evaluations_remaining,
+            ),
+            needs_payment_update=needs_payment_update(sub),
+            can_open_portal=can_portal,
+            auth_enforced=enforced_auth,
+            google_auth_enabled=is_google_auth_enabled(),
+            billing_configured=is_bachs_configured(),
+            free_daily_predictions_limit=free_pred_limit,
+            free_daily_evaluations_limit=free_eval_limit,
+        )
+
+    def _require_user(session: Session, session_token: str | None):
+        user = resolve_session_user(
+            session,
+            session_token,
+            secret_key=resolved_auth_secret,
+        )
+        if user is None:
+            raise HTTPException(
+                status_code=401,
+                detail={
+                    "code": "AUTH_REQUIRED",
+                    "message": "Please sign in to continue.",
+                },
+            )
+        return user
+
+    def _enforce_user_allocation(
+        session: Session,
+        session_token: str | None,
+        *,
+        resource_type: Literal["prediction", "evaluation"],
+    ) -> bool:
+        """Enforce login + daily free allocation when AUTH_ENFORCED=true.
+
+        Returns True when a user usage row was incremented and should be committed.
+        """
+        user = resolve_session_user(
+            session,
+            session_token,
+            secret_key=resolved_auth_secret,
+        )
+        if user is None:
+            if not enforced_auth:
+                return False
+            raise HTTPException(
+                status_code=401,
+                detail={
+                    "code": "AUTH_REQUIRED",
+                    "message": (
+                        "Sign in to run predictions and walk-forward evaluations."
+                    ),
+                },
+            )
+
+        sub = get_user_latest_subscription(session, user.id)
+        pro = has_pro_access(sub)
+        limit = free_pred_limit if resource_type == "prediction" else free_eval_limit
+        try:
+            consume_user_allocation(
+                session,
+                user,
+                resource_type=resource_type,
+                has_pro_access=pro,
+                limit=limit,
+            )
+        except AllocationExceededError as err:
+            raise HTTPException(
+                status_code=402,
+                detail={
+                    "code": "QUOTA_EXCEEDED",
+                    "message": str(err),
+                    "resource": err.resource_type,
+                    "used": err.used,
+                    "limit": err.limit,
+                    "resets_at": err.resets_at.isoformat(),
+                },
+            ) from err
+        return True
 
     def _enforce_rate_limit(
         limiter: SlidingWindowRateLimiter,
@@ -293,9 +584,25 @@ def create_app(
                 headers={"Retry-After": str(retry_after)},
             )
 
+    scheduler = (
+        BackgroundSyncScheduler(
+            api_sync_enabled=False if enable_background_scheduler is False else None,
+            csv_sync_enabled=False if enable_background_scheduler is False else None,
+        )
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        await scheduler.start()
+        try:
+            yield
+        finally:
+            await scheduler.stop()
+
     app = FastAPI(
         title="Football Engine Lab API",
         version="1.0.0",
+        lifespan=lifespan,
         summary=(
             "Quantitative football match analytics, explainable Poisson "
             "forecasting, and walk-forward backtesting API."
@@ -781,6 +1088,7 @@ def create_app(
     def create_prediction(
         request: PredictionRequest,
         session: DbSessionDep,
+        fq_session: Annotated[str | None, Cookie(alias=AUTH_COOKIE_NAME)] = None,
     ) -> PredictionResponse:
         """Compute a fixture prediction using the Sequential Independent Poisson model.
 
@@ -803,6 +1111,12 @@ def create_app(
                 ),
             )
 
+        consumed_quota = _enforce_user_allocation(
+            session,
+            fq_session,
+            resource_type="prediction",
+        )
+
         repo = FootballRepository(session)
         home_team = request.home_team
         away_team = request.away_team
@@ -813,6 +1127,8 @@ def create_app(
         if request.mode == "historical" and request.match_id is not None:
             match_detail = repo.get_match_detail(request.match_id)
             if match_detail is None:
+                if consumed_quota:
+                    session.rollback()
                 raise HTTPException(
                     status_code=404,
                     detail=f"Historical match {request.match_id} not found",
@@ -837,6 +1153,8 @@ def create_app(
         elif request.mode == "upcoming" and request.fixture_id is not None:
             fixture_detail = repo.get_scheduled_fixture_detail(request.fixture_id)
             if fixture_detail is None:
+                if consumed_quota:
+                    session.rollback()
                 raise HTTPException(
                     status_code=404,
                     detail=f"Scheduled fixture {request.fixture_id} not found",
@@ -864,6 +1182,8 @@ def create_app(
                 allow_neutral_teams=(request.mode in ("historical", "upcoming")),
             )
         except ValueError as error:
+            if consumed_quota:
+                session.rollback()
             raise HTTPException(status_code=400, detail=str(error)) from error
 
         snapshot_hash = repo.compute_data_snapshot_hash(
@@ -898,6 +1218,8 @@ def create_app(
             )
             session.commit()
             response_payload.slug = saved.slug
+        elif consumed_quota:
+            session.commit()
 
         return response_payload
 
@@ -960,6 +1282,7 @@ def create_app(
     def create_evaluation(
         request: EvaluationRequest,
         session: DbSessionDep,
+        fq_session: Annotated[str | None, Cookie(alias=AUTH_COOKIE_NAME)] = None,
     ) -> EvaluationResponse:
         """Execute a strict chronological walk-forward backtest across
         `evaluation_seasons` after warming up on `warmup_seasons`.
@@ -976,6 +1299,12 @@ def create_app(
                     f"Active model: {MODEL_ID}"
                 ),
             )
+
+        consumed_quota = _enforce_user_allocation(
+            session,
+            fq_session,
+            resource_type="evaluation",
+        )
 
         repo = FootballRepository(session)
         all_seasons = list(request.warmup_seasons) + list(request.evaluation_seasons)
@@ -996,6 +1325,8 @@ def create_app(
         cached_payload = evaluation_cache.get(cache_key)
         if cached_payload is not None:
             evaluation_cache.move_to_end(cache_key)
+            if consumed_quota:
+                session.commit()
             return EvaluationResponse.model_validate(cached_payload)
 
         # 2. Persistent DB snapshot hit for default public grid (survives restarts)
@@ -1013,10 +1344,17 @@ def create_app(
                 evaluation_cache[cache_key] = persisted_payload
                 if len(evaluation_cache) > max_cached_evaluations:
                     evaluation_cache.popitem(last=False)
+                if consumed_quota:
+                    session.commit()
                 return EvaluationResponse.model_validate(persisted_payload)
 
         # 3. Cache miss: enforce strict per-IP heavy-compute rate limit
-        _enforce_rate_limit(eval_limiter, "evaluation")
+        try:
+            _enforce_rate_limit(eval_limiter, "evaluation")
+        except HTTPException:
+            if consumed_quota:
+                session.rollback()
+            raise
 
         try:
             experiment = run_poisson_experiment(
@@ -1027,6 +1365,8 @@ def create_app(
                 max_goals=request.max_goals,
             )
         except ValueError as error:
+            if consumed_quota:
+                session.rollback()
             raise HTTPException(status_code=400, detail=str(error)) from error
 
         preds_df = experiment.predictions
@@ -1153,6 +1493,8 @@ def create_app(
             )
             session.commit()
             eval_response.slug = saved.slug
+        elif consumed_quota:
+            session.commit()
 
         evaluation_cache[cache_key] = eval_response.model_dump(mode="json")
         if len(evaluation_cache) > max_cached_evaluations:
@@ -1487,6 +1829,124 @@ def create_app(
         )
 
     @app.post(
+        "/api/v1/sync/csvs",
+        response_model=BatchCsvSyncResponse,
+        tags=["Live API Sync"],
+        summary="Download latest league CSVs from football-data.co.uk and ingest",
+        response_description=(
+            "Per-league summary of downloaded CSV files and newly ingested matches."
+        ),
+        responses={
+            403: {"model": ErrorResponse, "description": "Admin authentication required."}
+        },
+    )
+    def trigger_batch_csv_sync(
+        request: BatchCsvSyncRequest,
+        x_admin_key: Annotated[str | None, Header(alias="X-Admin-Key")] = None,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> BatchCsvSyncResponse:
+        """Cron endpoint to download the latest season CSV for each configured league
+        from football-data.co.uk and ingest new matches and bookmaker odds into PostgreSQL.
+        """
+        _require_admin_access(x_admin_key=x_admin_key, authorization=authorization)
+        summary = download_and_ingest_latest_csvs(
+            leagues=request.leagues,
+            season_name=request.season_name,
+            ingest_after_download=not request.download_only,
+            force_ingest_unchanged=request.force_ingest_unchanged,
+        )
+        return BatchCsvSyncResponse(
+            season_name=summary.season_name,
+            started_at=summary.started_at,
+            completed_at=summary.completed_at,
+            leagues_attempted=summary.leagues_attempted,
+            leagues_succeeded=summary.leagues_succeeded,
+            leagues_failed=summary.leagues_failed,
+            total_created_matches=summary.total_created_matches,
+            total_existing_matches=summary.total_existing_matches,
+            results=[
+                LeagueCsvSyncItemSchema(
+                    competition_code=item.competition_code,
+                    competition_name=item.competition_name,
+                    season_name=item.season_name,
+                    source_url=item.source_url,
+                    file_path=item.file_path,
+                    status=item.status,
+                    downloaded_bytes=item.downloaded_bytes,
+                    changed=item.changed,
+                    created_matches=item.created_matches,
+                    existing_matches=item.existing_matches,
+                    ignored_incomplete_matches=item.ignored_incomplete_matches,
+                    error=item.error,
+                )
+                for item in summary.results
+            ],
+        )
+
+    @app.post(
+        "/api/v1/sync/all",
+        response_model=BatchApiSyncResponse,
+        tags=["Live API Sync"],
+        summary="Sync all configured leagues from the live API source",
+        response_description=(
+            "Per-league summary of newly ingested completed matches and upcoming "
+            "scheduled fixtures across all configured leagues."
+        ),
+        responses={
+            403: {"model": ErrorResponse, "description": "Admin authentication required."}
+        },
+    )
+    def trigger_batch_api_sync(
+        request: BatchApiSyncRequest,
+        x_admin_key: Annotated[str | None, Header(alias="X-Admin-Key")] = None,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> BatchApiSyncResponse:
+        """Cron endpoint to synchronize completed results and upcoming scheduled
+        fixtures across all configured leagues via football-data.org (primary)
+        with api-football.com fallback.
+        """
+        _require_admin_access(x_admin_key=x_admin_key, authorization=authorization)
+        summary = sync_all_live_leagues(
+            leagues=request.leagues,
+            season_name=request.season_name,
+            provider=request.provider,
+            include_odds=request.include_odds,
+            include_statistics_for_new=request.include_statistics_for_new,
+            max_stats_requests=request.max_stats_requests,
+            max_odds_pages=request.max_odds_pages,
+        )
+        return BatchApiSyncResponse(
+            season_name=summary.season_name,
+            provider_requested=summary.provider_requested,
+            started_at=summary.started_at,
+            completed_at=summary.completed_at,
+            leagues_attempted=summary.leagues_attempted,
+            leagues_succeeded=summary.leagues_succeeded,
+            leagues_failed=summary.leagues_failed,
+            total_created_matches=summary.total_created_matches,
+            total_upserted_scheduled_fixtures=(
+                summary.total_upserted_scheduled_fixtures
+            ),
+            results=[
+                LeagueApiSyncItemSchema(
+                    competition_code=item.competition_code,
+                    season_name=item.season_name,
+                    status=item.status,
+                    provider=item.provider,
+                    created_completed_matches=item.created_completed_matches,
+                    existing_completed_matches=item.existing_completed_matches,
+                    upserted_scheduled_fixtures=item.upserted_scheduled_fixtures,
+                    synced_odds_records=item.synced_odds_records,
+                    requests_used=item.requests_used,
+                    requests_remaining=item.requests_remaining,
+                    fallback_used=item.fallback_used,
+                    error=item.error,
+                )
+                for item in summary.results
+            ],
+        )
+
+    @app.post(
         "/api/v1/feedback",
         response_model=FeedbackResponse,
         tags=["Feedback"],
@@ -1549,6 +2009,452 @@ def create_app(
             )
             for row in rows
         ]
+
+    # ------------------------------------------------------------------
+    # Authentication Endpoints
+    # ------------------------------------------------------------------
+
+    @app.get(
+        "/api/v1/auth/username-available",
+        response_model=UsernameAvailabilityResponse,
+        tags=["Authentication"],
+        summary="Validate username format and check database availability",
+        response_description="Whether the candidate username matches the regex and is available.",
+    )
+    def check_username_available(
+        username: Annotated[
+            str,
+            Query(
+                min_length=1,
+                max_length=64,
+                description="Candidate username to validate and check in the database.",
+            ),
+        ],
+        session: DbSessionDep,
+    ) -> UsernameAvailabilityResponse:
+        """Check whether a username adheres to the required regex and is not already taken."""
+        valid, available, normalized, reason = check_username_availability(
+            session,
+            username,
+        )
+        return UsernameAvailabilityResponse(
+            username=normalized,
+            valid=valid,
+            available=available,
+            reason=reason,
+        )
+
+    @app.post(
+        "/api/v1/auth/register",
+        response_model=AuthSessionResponse,
+        tags=["Authentication"],
+        summary="Register a new user account with username, email, and password",
+        response_description="Authenticated user profile, usage limits, and session cookie.",
+        responses={
+            400: {"model": ErrorResponse, "description": "Invalid username, email, name, or password."},
+            409: {"model": ErrorResponse, "description": "Username or email address already registered."},
+            429: {"model": ErrorResponse, "description": "Auth rate limit exceeded."},
+        },
+    )
+    def register_user(
+        request: RegisterRequest,
+        response: Response,
+        session: DbSessionDep,
+    ) -> AuthSessionResponse:
+        """Create a new email/password account and start an HttpOnly cookie session."""
+        _enforce_rate_limit(auth_limiter, "authentication")
+        try:
+            user = register_email_user(
+                session,
+                username=request.username,
+                email=request.email,
+                name=request.name,
+                password=request.password,
+            )
+            raw_token, _ = create_user_session(
+                session,
+                user,
+                secret_key=resolved_auth_secret,
+            )
+            session.commit()
+        except (DuplicateEmailError, DuplicateUsernameError) as err:
+            session.rollback()
+            raise HTTPException(status_code=409, detail=str(err)) from err
+        except (InvalidUsernameError, AuthError) as err:
+            session.rollback()
+            raise HTTPException(status_code=400, detail=str(err)) from err
+
+        _set_session_cookie(response, raw_token)
+        return _build_auth_session_response(session, user)
+
+    @app.post(
+        "/api/v1/auth/login",
+        response_model=AuthSessionResponse,
+        tags=["Authentication"],
+        summary="Log in with email and password",
+        response_description="Authenticated user profile, subscription state, and session cookie.",
+        responses={
+            401: {"model": ErrorResponse, "description": "Invalid email or password."},
+            429: {"model": ErrorResponse, "description": "Auth rate limit exceeded."},
+        },
+    )
+    def login_user(
+        request: LoginRequest,
+        response: Response,
+        session: DbSessionDep,
+    ) -> AuthSessionResponse:
+        """Authenticate an email/password account and issue an HttpOnly session cookie."""
+        _enforce_rate_limit(auth_limiter, "authentication")
+        try:
+            user = authenticate_email_user(
+                session,
+                email=request.email,
+                password=request.password,
+            )
+            raw_token, _ = create_user_session(
+                session,
+                user,
+                secret_key=resolved_auth_secret,
+            )
+            session.commit()
+        except InvalidCredentialsError as err:
+            session.rollback()
+            raise HTTPException(status_code=401, detail=str(err)) from err
+
+        _set_session_cookie(response, raw_token)
+        return _build_auth_session_response(session, user)
+
+    @app.post(
+        "/api/v1/auth/logout",
+        response_model=LogoutResponse,
+        tags=["Authentication"],
+        summary="Log out and revoke the active session",
+        response_description="Confirmation that the session cookie was revoked and cleared.",
+    )
+    def logout_user(
+        response: Response,
+        session: DbSessionDep,
+        fq_session: Annotated[str | None, Cookie(alias=AUTH_COOKIE_NAME)] = None,
+    ) -> LogoutResponse:
+        """Revoke the current server-side session token and clear the cookie."""
+        if revoke_user_session(session, fq_session, secret_key=resolved_auth_secret):
+            session.commit()
+        _clear_session_cookie(response)
+        return LogoutResponse()
+
+    @app.get(
+        "/api/v1/auth/me",
+        response_model=AuthSessionResponse,
+        tags=["Authentication"],
+        summary="Get the current authenticated user, quota usage, and auth config",
+        response_description="Current session state, subscription status, daily usage, and feature flags.",
+    )
+    def get_auth_me(
+        session: DbSessionDep,
+        fq_session: Annotated[str | None, Cookie(alias=AUTH_COOKIE_NAME)] = None,
+    ) -> AuthSessionResponse:
+        """Inspect the active session, Pro access state, daily usage, and Google OAuth flag."""
+        user = resolve_session_user(
+            session,
+            fq_session,
+            secret_key=resolved_auth_secret,
+        )
+        return _build_auth_session_response(session, user)
+
+    @app.get(
+        "/api/v1/auth/google/start",
+        tags=["Authentication"],
+        summary="Start Google OAuth 2.0 sign-in flow (disabled until configured)",
+        response_description="302 redirect to Google OAuth consent screen when enabled.",
+        responses={
+            503: {
+                "model": ErrorResponse,
+                "description": "Google OAuth is disabled until credentials are configured.",
+            }
+        },
+    )
+    def start_google_auth() -> RedirectResponse:
+        """Redirect to Google OAuth 2.0 when GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are set."""
+        state = create_oauth_state_token(secret_key=resolved_auth_secret)
+        try:
+            authorize_url = build_google_authorize_url(state=state)
+        except GoogleAuthDisabledError as err:
+            raise HTTPException(status_code=503, detail=str(err)) from err
+
+        redirect = RedirectResponse(url=authorize_url, status_code=302)
+        redirect.set_cookie(
+            key=GOOGLE_STATE_COOKIE_NAME,
+            value=state,
+            httponly=True,
+            secure=cookie_secure,
+            samesite="lax",
+            max_age=600,
+            path="/",
+        )
+        return redirect
+
+    @app.get(
+        "/api/v1/auth/google/callback",
+        tags=["Authentication"],
+        summary="Complete Google OAuth 2.0 callback (disabled until configured)",
+        response_description="302 redirect back to the frontend account page with session cookie.",
+        responses={
+            400: {"model": ErrorResponse, "description": "Invalid OAuth state or code."},
+            503: {
+                "model": ErrorResponse,
+                "description": "Google OAuth is disabled until credentials are configured.",
+            },
+        },
+    )
+    def google_auth_callback(
+        session: DbSessionDep,
+        code: Annotated[str | None, Query()] = None,
+        state: Annotated[str | None, Query()] = None,
+        fq_google_oauth_state: Annotated[
+            str | None, Cookie(alias=GOOGLE_STATE_COOKIE_NAME)
+        ] = None,
+    ) -> RedirectResponse:
+        """Verify CSRF state, exchange the Google authorization code, and sign the user in."""
+        if not is_google_auth_enabled():
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "Google sign-in is disabled until GOOGLE_CLIENT_ID and "
+                    "GOOGLE_CLIENT_SECRET are configured."
+                ),
+            )
+        if not code or not verify_oauth_state_token(
+            state,
+            fq_google_oauth_state,
+            secret_key=resolved_auth_secret,
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid or expired Google OAuth state.",
+            )
+        try:
+            user = exchange_google_code_and_upsert_user(session, code=code)
+            raw_token, _ = create_user_session(
+                session,
+                user,
+                secret_key=resolved_auth_secret,
+            )
+            session.commit()
+        except GoogleAuthDisabledError as err:
+            session.rollback()
+            raise HTTPException(status_code=503, detail=str(err)) from err
+        except AuthError as err:
+            session.rollback()
+            raise HTTPException(status_code=400, detail=str(err)) from err
+
+        redirect = RedirectResponse(url=f"{get_frontend_url()}/account", status_code=302)
+        _set_session_cookie(redirect, raw_token)
+        redirect.delete_cookie(
+            key=GOOGLE_STATE_COOKIE_NAME,
+            path="/",
+            httponly=True,
+            secure=cookie_secure,
+            samesite="lax",
+        )
+        return redirect
+
+    # ------------------------------------------------------------------
+    # Billing & Bachs Subscription Endpoints
+    # ------------------------------------------------------------------
+
+    @app.get(
+        "/api/v1/billing/plans",
+        response_model=BillingPlansResponse,
+        tags=["Billing"],
+        summary="List available Pro subscription plans and Free daily limits",
+        response_description="Server-defined Monthly and Yearly Pro plans and free-tier quotas.",
+    )
+    def list_billing_plans() -> BillingPlansResponse:
+        """Return configured Pro subscription plans without exposing internal product IDs."""
+        plans = get_configured_plans()
+        return BillingPlansResponse(
+            billing_configured=is_bachs_configured(),
+            free_daily_predictions_limit=free_pred_limit,
+            free_daily_evaluations_limit=free_eval_limit,
+            plans=[
+                BillingPlanSchema(
+                    plan_key=plan.plan_key,
+                    name=plan.name,
+                    description=plan.description,
+                    currency=plan.currency,
+                    amount=plan.amount,
+                    interval=plan.interval,
+                    frequency=plan.frequency,
+                    savings_badge=plan.savings_badge,
+                )
+                for plan in plans
+            ],
+        )
+
+    @app.get(
+        "/api/v1/billing/status",
+        response_model=BillingStatusResponse,
+        tags=["Billing"],
+        summary="Get the signed-in user's subscription access and daily usage",
+        response_description="Authoritative database-backed subscription status and daily quota usage.",
+        responses={401: {"model": ErrorResponse, "description": "Authentication required."}},
+    )
+    def get_billing_status(
+        session: DbSessionDep,
+        fq_session: Annotated[str | None, Cookie(alias=AUTH_COOKIE_NAME)] = None,
+    ) -> BillingStatusResponse:
+        """Return the user's current tier, webhook-synced subscription, and daily usage."""
+        user = _require_user(session, fq_session)
+        sub = get_user_latest_subscription(session, user.id)
+        pro = has_pro_access(sub)
+        usage_snap = get_user_daily_usage_snapshot(
+            session,
+            user,
+            has_pro_access=pro,
+            predictions_limit=free_pred_limit,
+            evaluations_limit=free_eval_limit,
+        )
+        can_portal = bool(
+            user.bachs_customer_id
+            or (sub is not None and sub.bachs_customer_id)
+        )
+        return BillingStatusResponse(
+            tier="pro" if pro else "free",
+            has_pro_access=pro,
+            needs_payment_update=needs_payment_update(sub),
+            can_open_portal=can_portal,
+            subscription=_serialize_subscription(sub),
+            usage=DailyUsageSchema(
+                usage_date=usage_snap.usage_date,
+                resets_at=usage_snap.resets_at,
+                unlimited=usage_snap.unlimited,
+                predictions_used=usage_snap.predictions_used,
+                predictions_limit=usage_snap.predictions_limit,
+                predictions_remaining=usage_snap.predictions_remaining,
+                evaluations_used=usage_snap.evaluations_used,
+                evaluations_limit=usage_snap.evaluations_limit,
+                evaluations_remaining=usage_snap.evaluations_remaining,
+            ),
+        )
+
+    @app.post(
+        "/api/v1/billing/checkout",
+        response_model=CheckoutSessionResponse,
+        tags=["Billing"],
+        summary="Create a Bachs hosted subscription checkout session",
+        response_description="Bachs hosted checkout URL (or Customer Portal URL if already Pro).",
+        responses={
+            401: {"model": ErrorResponse, "description": "Authentication required."},
+            502: {"model": ErrorResponse, "description": "Upstream Bachs API error."},
+            503: {
+                "model": ErrorResponse,
+                "description": "Billing unconfigured or uncertain write outcome.",
+            },
+        },
+    )
+    def create_billing_checkout(
+        request: CheckoutSessionRequest,
+        session: DbSessionDep,
+        fq_session: Annotated[str | None, Cookie(alias=AUTH_COOKIE_NAME)] = None,
+    ) -> CheckoutSessionResponse:
+        """Start a Bachs hosted checkout for the chosen Pro plan ('monthly' or 'yearly')."""
+        user = _require_user(session, fq_session)
+        try:
+            result = start_subscription_checkout(
+                session,
+                user,
+                plan_key=request.plan,
+                client=bachs_client,  # type: ignore[arg-type]
+            )
+        except BillingConfigError as err:
+            raise HTTPException(status_code=503, detail=str(err)) from err
+        except BillingUncertainError as err:
+            raise HTTPException(status_code=503, detail=str(err)) from err
+        except BillingError as err:
+            raise HTTPException(status_code=502, detail=str(err)) from err
+
+        return CheckoutSessionResponse(
+            action=result.action,
+            url=result.url,
+            checkout_id=result.checkout_id,
+            reused=result.reused,
+        )
+
+    @app.post(
+        "/api/v1/billing/portal",
+        response_model=PortalSessionResponse,
+        tags=["Billing"],
+        summary="Create a Bachs Customer Portal session for the signed-in user",
+        response_description="Fresh short-lived Bachs Customer Portal URL.",
+        responses={
+            400: {"model": ErrorResponse, "description": "User has no billing customer profile yet."},
+            401: {"model": ErrorResponse, "description": "Authentication required."},
+            502: {"model": ErrorResponse, "description": "Upstream Bachs API error."},
+            503: {"model": ErrorResponse, "description": "Billing not configured."},
+        },
+    )
+    def create_billing_portal(
+        session: DbSessionDep,
+        fq_session: Annotated[str | None, Cookie(alias=AUTH_COOKIE_NAME)] = None,
+    ) -> PortalSessionResponse:
+        """Generate a fresh Bachs Customer Portal session URL for the authenticated user."""
+        user = _require_user(session, fq_session)
+        try:
+            portal_url = create_billing_portal_session(
+                session,
+                user,
+                client=bachs_client,  # type: ignore[arg-type]
+            )
+        except BillingConfigError as err:
+            raise HTTPException(status_code=503, detail=str(err)) from err
+        except BillingError as err:
+            status_code = 400 if "No billing profile" in str(err) else 502
+            raise HTTPException(status_code=status_code, detail=str(err)) from err
+
+        return PortalSessionResponse(url=portal_url)
+
+    @app.post(
+        "/api/v1/webhooks/bachs",
+        response_model=WebhookAckResponse,
+        tags=["Billing"],
+        summary="Receive and verify Bachs subscription lifecycle webhooks",
+        response_description="Acknowledgement after verifying signature and reconciling state.",
+        responses={
+            400: {"model": ErrorResponse, "description": "Invalid X-Bachs-Signature-V2 signature."},
+            500: {"model": ErrorResponse, "description": "Transient processing error; Bachs will retry."},
+            503: {"model": ErrorResponse, "description": "Webhook signing secret not configured."},
+        },
+    )
+    async def receive_bachs_webhook(
+        request: Request,
+        session: DbSessionDep,
+    ) -> WebhookAckResponse:
+        """Verify X-Bachs-Signature-V2 against raw bytes and atomically update subscription access."""
+        raw_body = await request.body()
+        headers = {k: v for k, v in request.headers.items()}
+        try:
+            result = process_bachs_webhook(
+                session,
+                raw_body=raw_body,
+                headers=headers,
+                webhook_secret=bachs_webhook_secret,
+            )
+        except InvalidWebhookSignatureError as err:
+            raise HTTPException(status_code=400, detail=str(err)) from err
+        except BillingConfigError as err:
+            raise HTTPException(status_code=503, detail=str(err)) from err
+        except Exception as err:
+            session.rollback()
+            raise HTTPException(
+                status_code=500,
+                detail="Transient error while processing webhook event.",
+            ) from err
+
+        return WebhookAckResponse(
+            status=result.status,
+            event_id=result.event_id,
+            event_type=result.event_type,
+        )
 
     return app
 

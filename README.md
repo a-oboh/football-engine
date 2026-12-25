@@ -241,7 +241,47 @@ uv run football-analytics serve --host 127.0.0.1 --port 8000 --reload
   - `GET /api/v1/fixtures/upcoming` — Upcoming scheduled fixtures and pre-match odds
   - `POST /api/v1/predictions` & `GET /api/v1/predictions/{slug}` — Run or retrieve reproducible match predictions (`hypothetical`, `historical` walk-forward cutoff, or `upcoming` modes)
   - `POST /api/v1/evaluations` & `GET /api/v1/evaluations/{slug}` — Run or retrieve walk-forward backtests with calibration curves and bookmaker comparisons
-  - `POST /api/v1/sync/api-football` & `GET /api/v1/sync/status` — Trigger live `api-football.com` ingestion and inspect sync logs
+  - `POST /api/v1/sync`, `POST /api/v1/sync/football-data`, `POST /api/v1/sync/api-football`, `POST /api/v1/sync/csvs`, `POST /api/v1/sync/all`, & `GET /api/v1/sync/status` — Trigger single-league or multi-league CSV/API sync jobs and inspect sync audit logs
+  - `GET /api/v1/auth/username-available`, `POST /api/v1/auth/register`, `POST /api/v1/auth/login`, `POST /api/v1/auth/logout`, `GET /api/v1/auth/me` — Username regex & DB availability checks, email/password accounts, and HttpOnly cookie sessions
+  - `GET /api/v1/auth/google/start` & `GET /api/v1/auth/google/callback` — Google OAuth 2.0 sign-in (disabled with HTTP `503` until `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` are configured)
+  - `GET /api/v1/billing/plans`, `GET /api/v1/billing/status`, `POST /api/v1/billing/checkout`, `POST /api/v1/billing/portal` — Pro subscription plans (`monthly` / `yearly`), Bachs hosted checkout, and Bachs Customer Portal sessions
+  - `POST /api/v1/webhooks/bachs` — Verified `X-Bachs-Signature-V2` webhook receiver driving subscription access
+
+## Scheduled Background Sync & Production Cron Jobs
+
+Two idempotent sync jobs keep the database fresh in production:
+
+1. **Latest CSV Download & Ingest (`sync-csvs`)** — Downloads the current season's CSV for each league (`E0`, `E1`, `SP1`, `I1`, `D1`, `F1`) from `football-data.co.uk`, skips unchanged files via SHA-256 check, writes atomically to `CSV_DATA_DIR`, and ingests newly completed matches & closing bookmaker odds:
+   ```bash
+   uv run football-analytics sync-csvs
+   ```
+2. **Multi-League Live API Sync (`sync-all`)** — Syncs newly finished matches and upcoming scheduled fixtures across all configured `LIVE_SYNC_LEAGUES` via `football-data.org` (with automatic `api-football.com` fallback):
+   ```bash
+   uv run football-analytics sync-all
+   ```
+
+**Three ways to schedule them in production:**
+- **In-app FastAPI background scheduler** (single-instance or multi-worker safe via PostgreSQL advisory locks): set `AUTO_SYNC_ENABLED=true` (`AUTO_SYNC_INTERVAL_HOURS=6`) and `AUTO_CSV_SYNC_ENABLED=true` (`AUTO_CSV_SYNC_INTERVAL_HOURS=24`) in `.env`.
+- **System / container cron**: see [`ops/cron/crontab.example`](./ops/cron/crontab.example) running `football-analytics sync-csvs` daily at `04:30 UTC` and `football-analytics sync-all` every 6 hours.
+- **GitHub Actions HTTP cron**: see [`.github/workflows/scheduled-sync.yml`](./.github/workflows/scheduled-sync.yml) calling admin-protected `POST /api/v1/sync/csvs` and `POST /api/v1/sync/all` using `API_BASE_URL` and `ADMIN_API_KEY` secrets.
+
+## User Authentication, Free Allocation & Bachs Pro Subscriptions
+
+When `AUTH_ENFORCED=true`:
+
+- **Public read endpoints** (`/api/v1/overview`, `/api/v1/competitions`, `/api/v1/matches`, `/api/v1/fixtures/upcoming`, `/api/v1/models`, and shared `/api/v1/predictions/{slug}` / `/api/v1/evaluations/{slug}` snapshots) remain accessible without signing in.
+- **`POST /api/v1/predictions` and `POST /api/v1/evaluations`** require a signed-in user session (`fq_session` HttpOnly cookie) and enforce UTC daily free-tier allocations (`FREE_DAILY_PREDICTIONS_LIMIT=10`, `FREE_DAILY_EVALUATIONS_LIMIT=2`). Exceeding the allocation returns HTTP `402` (`QUOTA_EXCEEDED`).
+- **Google OAuth 2.0** remains disabled until both `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` are set in `.env`.
+- **Bachs Subscriptions** (`bachs>=2.0.0` Python SDK):
+  - `BACHS_API_KEY` automatically selects sandbox (`sk_sandbox_...`) or live (`sk_live_...`).
+  - `BACHS_PRO_PRODUCT_ID` (Monthly, `$10.00/mo`) and `BACHS_PRO_YEARLY_PRODUCT_ID` (Yearly, `$100.00/yr`) map server-side plan keys (`monthly`, `yearly`) to Bachs recurring products.
+  - Pro unlimited access is granted strictly for `trialing` and `active` subscriptions synced from verified webhooks (`customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`); `past_due`, `unpaid`, and `canceled` subscriptions immediately revert to Free daily limits until payment succeeds.
+  - Leave `BACHS_CHECKOUT_SUCCESS_URL` and `BACHS_CHECKOUT_CANCEL_URL` blank during local development (Bachs rejects `localhost` redirect URLs).
+  - For local webhook testing with the Bachs CLI, forward events and copy the printed `whsec_...` into `BACHS_WEBHOOK_SECRET`:
+    ```bash
+    bachs listen --forward-to localhost:8000/api/v1/webhooks/bachs \
+      --events customer.subscription.created,customer.subscription.updated,customer.subscription.deleted,invoice.paid,invoice.payment_failed
+    ```
 
 The companion React frontend lives in the sibling directory [`../football-web`](../football-web).
 

@@ -1,3 +1,4 @@
+from .billing import BachsWebhookEvent, BillingCheckoutOperation, Subscription
 from .bookmaker import Bookmaker
 from .competition import Competition
 from .experiment_snapshot import SavedEvaluation, SavedPrediction
@@ -10,6 +11,7 @@ from .scheduled_fixture import ApiSyncLog, FixtureOdds, ScheduledFixture
 from .season import Season
 from .team import Team
 from .team_alias import TeamAlias
+from .user import User, UserDailyUsage, UserSession
 
 __all__ = [
     "Competition",
@@ -27,4 +29,10 @@ __all__ = [
     "SavedPrediction",
     "SavedEvaluation",
     "FeedbackSubmission",
+    "User",
+    "UserSession",
+    "UserDailyUsage",
+    "Subscription",
+    "BachsWebhookEvent",
+    "BillingCheckoutOperation",
 ]

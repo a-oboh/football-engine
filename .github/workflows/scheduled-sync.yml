@@ -1,0 +1,54 @@
+name: Scheduled Data Sync
+
+on:
+  schedule:
+    # Job 1: Daily at 04:30 UTC — download latest football-data.co.uk CSVs & ingest
+    - cron: "30 4 * * *"
+    # Job 2: Every 6 hours — sync live results & upcoming fixtures from API source
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      job:
+        description: "Which sync job to run"
+        required: true
+        default: "both"
+        type: choice
+        options:
+          - both
+          - csvs
+          - api
+
+jobs:
+  sync-latest-csvs:
+    name: Download & Ingest Latest League CSVs
+    if: >
+      (github.event_name == 'schedule' && github.event.schedule == '30 4 * * *') ||
+      (github.event_name == 'workflow_dispatch' && (inputs.job == 'csvs' || inputs.job == 'both'))
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger POST /api/v1/sync/csvs
+        env:
+          API_BASE_URL: ${{ secrets.API_BASE_URL }}
+          ADMIN_API_KEY: ${{ secrets.ADMIN_API_KEY }}
+        run: |
+          curl -fsSL -X POST "${API_BASE_URL%/}/api/v1/sync/csvs" \
+            -H "Content-Type: application/json" \
+            -H "X-Admin-Key: ${ADMIN_API_KEY}" \
+            -d '{}'
+
+  sync-live-api:
+    name: Sync All Leagues from Live API
+    if: >
+      (github.event_name == 'schedule' && github.event.schedule == '0 */6 * * *') ||
+      (github.event_name == 'workflow_dispatch' && (inputs.job == 'api' || inputs.job == 'both'))
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger POST /api/v1/sync/all
+        env:
+          API_BASE_URL: ${{ secrets.API_BASE_URL }}
+          ADMIN_API_KEY: ${{ secrets.ADMIN_API_KEY }}
+        run: |
+          curl -fsSL -X POST "${API_BASE_URL%/}/api/v1/sync/all" \
+            -H "Content-Type: application/json" \
+            -H "X-Admin-Key: ${ADMIN_API_KEY}" \
+            -d '{"provider": "auto"}'

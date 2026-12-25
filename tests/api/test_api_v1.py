@@ -151,7 +151,7 @@ def test_overview_and_catalogue_endpoints(session: Session) -> None:
 def test_prediction_hypothetical_and_historical_modes_and_permalink(
     session: Session,
 ) -> None:
-    app = create_app()
+    app = create_app(auth_enforced=False)
     create_pred_fn = _find_endpoint(app, "/api/v1/predictions", "POST")
     get_pred_fn = _find_endpoint(app, "/api/v1/predictions/{slug}", "GET")
 
@@ -197,7 +197,7 @@ def test_prediction_hypothetical_and_historical_modes_and_permalink(
 def test_walk_forward_evaluation_endpoint_and_bookmaker_benchmark(
     session: Session,
 ) -> None:
-    app = create_app()
+    app = create_app(auth_enforced=False)
     create_eval_fn = _find_endpoint(app, "/api/v1/evaluations", "POST")
     get_eval_fn = _find_endpoint(app, "/api/v1/evaluations/{slug}", "GET")
 
@@ -239,6 +239,8 @@ def test_openapi_schema_generation_and_swagger_metadata() -> None:
         "Evaluations",
         "Live API Sync",
         "Feedback",
+        "Authentication",
+        "Billing",
     ]
 
     expected_paths = {
@@ -258,7 +260,21 @@ def test_openapi_schema_generation_and_swagger_metadata() -> None:
         "/api/v1/sync/status",
         "/api/v1/sync/football-data",
         "/api/v1/sync/api-football",
+        "/api/v1/sync/csvs",
+        "/api/v1/sync/all",
         "/api/v1/feedback",
+        "/api/v1/auth/username-available",
+        "/api/v1/auth/register",
+        "/api/v1/auth/login",
+        "/api/v1/auth/logout",
+        "/api/v1/auth/me",
+        "/api/v1/auth/google/start",
+        "/api/v1/auth/google/callback",
+        "/api/v1/billing/plans",
+        "/api/v1/billing/status",
+        "/api/v1/billing/checkout",
+        "/api/v1/billing/portal",
+        "/api/v1/webhooks/bachs",
     }
     assert set(schema["paths"].keys()) == expected_paths
 
@@ -332,7 +348,7 @@ def test_admin_api_key_auth_allows_cron_even_in_public_mode(
 def test_evaluation_caching_and_rate_limiting(session: Session) -> None:
     from fastapi import HTTPException
 
-    app = create_app(evaluation_rate_limit=1)
+    app = create_app(evaluation_rate_limit=1, auth_enforced=False)
     create_eval_fn = _find_endpoint(app, "/api/v1/evaluations", "POST")
 
     req_a = EvaluationRequest(
