@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import os
 import secrets
 from collections.abc import Mapping
@@ -20,8 +19,13 @@ from bachs import (
     webhooks,
 )
 from sqlalchemy import desc, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from football_analytics.core.config import is_production_env
+from football_analytics.core.logging import get_logger
+from football_analytics.core.time import as_utc as _as_utc
+from football_analytics.core.time import parse_iso_datetime as _parse_iso_datetime
 from football_analytics.db.models import (
     BachsWebhookEvent,
     BillingCheckoutOperation,
@@ -29,7 +33,7 @@ from football_analytics.db.models import (
     User,
 )
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # Explicit access policy:
 # - `trialing` and `active` grant Pro (unlimited) access.
@@ -90,6 +94,41 @@ class WebhookResult:
 
 def is_bachs_configured() -> bool:
     return bool(os.getenv("BACHS_API_KEY", "").strip())
+
+
+def validate_production_billing_settings() -> None:
+    """Emit actionable startup warnings for Bachs production configuration."""
+    if not is_production_env():
+        return
+    api_key = os.getenv("BACHS_API_KEY", "").strip()
+    if not api_key:
+        logger.info("BACHS_API_KEY is not set; billing endpoints are disabled.")
+        return
+    if api_key.startswith("sk_sandbox_"):
+        logger.warning(
+            "APP_ENV=production is running with a Bachs SANDBOX key (sk_sandbox_*). "
+            "Switch BACHS_API_KEY to sk_live_* and update product IDs and "
+            "BACHS_WEBHOOK_SECRET before accepting live payments."
+        )
+    if not os.getenv("BACHS_WEBHOOK_SECRET", "").strip():
+        logger.warning(
+            "BACHS_API_KEY is set in production but BACHS_WEBHOOK_SECRET is empty; "
+            "POST /api/v1/webhooks/bachs will reject events with HTTP 503."
+        )
+    if not get_configured_plans():
+        logger.warning(
+            "BACHS_API_KEY is set in production but neither BACHS_PRO_PRODUCT_ID "
+            "nor BACHS_PRO_YEARLY_PRODUCT_ID is configured."
+        )
+    if not _public_redirect_url("BACHS_CHECKOUT_SUCCESS_URL"):
+        logger.warning(
+            "BACHS_CHECKOUT_SUCCESS_URL is missing or non-public in production; "
+            "users will not be automatically redirected back after checkout."
+        )
+    if not _public_redirect_url("BACHS_CHECKOUT_CANCEL_URL"):
+        logger.warning(
+            "BACHS_CHECKOUT_CANCEL_URL is missing or non-public in production."
+        )
 
 
 def get_bachs_api_key(override: str | None = None) -> str:
@@ -227,28 +266,6 @@ def needs_payment_update(subscription: Subscription | None) -> bool:
         subscription.last_payment_failed_at is not None
         and subscription.status not in PRO_ACCESS_STATUSES
     )
-
-
-def _as_utc(dt: datetime | None) -> datetime | None:
-    if dt is None:
-        return None
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=UTC)
-    return dt.astimezone(UTC)
-
-
-def _parse_iso_datetime(value: Any) -> datetime | None:
-    if not value or not isinstance(value, str):
-        return None
-    cleaned = value.strip()
-    if not cleaned:
-        return None
-    if cleaned.endswith("Z"):
-        cleaned = cleaned[:-1] + "+00:00"
-    try:
-        return _as_utc(datetime.fromisoformat(cleaned))
-    except ValueError:
-        return None
 
 
 def start_subscription_checkout(
@@ -586,7 +603,21 @@ def process_bachs_webhook(
             processed_at=now,
         )
     )
-    session.commit()
+    try:
+        session.commit()
+    except IntegrityError:
+        # Handle concurrent duplicate deliveries cleanly without returning 5xx.
+        session.rollback()
+        existing_after_conflict = session.scalar(
+            select(BachsWebhookEvent).where(BachsWebhookEvent.event_id == event_id)
+        )
+        if existing_after_conflict is not None:
+            return WebhookResult(
+                status="duplicate",
+                event_id=event_id,
+                event_type=event_type,
+            )
+        raise
 
     return WebhookResult(
         status="processed",

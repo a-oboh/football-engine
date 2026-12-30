@@ -12,6 +12,8 @@ from contextvars import ContextVar
 
 from fastapi import HTTPException, Request
 
+from football_analytics.core.config import env_int
+
 current_client_ip: ContextVar[str] = ContextVar("current_client_ip", default="local")
 
 
@@ -31,14 +33,7 @@ def extract_client_ip(request: Request) -> str:
 
 
 def get_env_int(name: str, default: int, *, minimum: int = 1) -> int:
-    raw = os.getenv(name, "").strip()
-    if not raw:
-        return default
-    try:
-        parsed = int(raw)
-        return max(minimum, parsed)
-    except ValueError:
-        return default
+    return env_int(name, default, minimum=minimum)
 
 
 def verify_admin_access(

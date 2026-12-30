@@ -10,13 +10,21 @@ import re
 import secrets
 import time
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 from urllib.parse import urlencode
 
 import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from football_analytics.core.config import is_production_env
+from football_analytics.core.logging import get_logger
+from football_analytics.core.time import as_utc as _as_utc
 from football_analytics.db.models import User, UserSession
+
+logger = get_logger(__name__)
+
+CookieSameSite = Literal["lax", "strict", "none"]
 
 AUTH_COOKIE_NAME = "fq_session"
 GOOGLE_STATE_COOKIE_NAME = "fq_google_oauth_state"
@@ -137,12 +145,55 @@ def get_auth_secret_key(override: str | None = None) -> str:
 def get_auth_cookie_secure(override: bool | None = None) -> bool:
     if override is not None:
         return override
-    return os.getenv("AUTH_COOKIE_SECURE", "false").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
+    raw = os.getenv("AUTH_COOKIE_SECURE", "").strip().lower()
+    if not raw:
+        return is_production_env()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def get_auth_cookie_samesite(override: CookieSameSite | None = None) -> CookieSameSite:
+    raw = (
+        override
+        if override is not None
+        else os.getenv("AUTH_COOKIE_SAMESITE", "lax")
+    ).strip().lower()
+    if raw in ("lax", "strict", "none"):
+        return raw  # type: ignore[return-value]
+    return "lax"
+
+
+def get_auth_cookie_domain(override: str | None = None) -> str | None:
+    raw = (
+        override
+        if override is not None
+        else os.getenv("AUTH_COOKIE_DOMAIN", "")
+    ).strip()
+    return raw or None
+
+
+def validate_production_auth_settings(
+    secret_key: str,
+    *,
+    cookie_secure: bool,
+    cookie_samesite: CookieSameSite,
+) -> None:
+    """Enforce safe session-signing and cookie settings in production."""
+    if cookie_samesite == "none" and not cookie_secure:
+        raise RuntimeError(
+            "AUTH_COOKIE_SAMESITE='none' requires AUTH_COOKIE_SECURE=true."
+        )
+    if not is_production_env():
+        return
+    if secret_key == _DEFAULT_DEV_SECRET or len(secret_key) < 32:
+        raise RuntimeError(
+            "Production requires a strong AUTH_SECRET_KEY (at least 32 characters, "
+            "not the default local dev secret)."
+        )
+    if not cookie_secure:
+        logger.warning(
+            "AUTH_COOKIE_SECURE is disabled while APP_ENV=production; "
+            "set AUTH_COOKIE_SECURE=true behind HTTPS."
+        )
 
 
 def is_auth_enforced(override: bool | None = None) -> bool:
@@ -221,12 +272,6 @@ def _hash_session_token(raw_token: str, *, secret_key: str) -> str:
         raw_token.encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()
-
-
-def _as_utc(dt: datetime) -> datetime:
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=UTC)
-    return dt.astimezone(UTC)
 
 
 def register_email_user(

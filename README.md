@@ -283,5 +283,14 @@ When `AUTH_ENFORCED=true`:
       --events customer.subscription.created,customer.subscription.updated,customer.subscription.deleted,invoice.paid,invoice.payment_failed
     ```
 
+## Beta Deployment (Render + Vercel + Bachs Live)
+
+Production containerization and Render Infrastructure-as-Code are included in this repository:
+
+- [`Dockerfile`](./Dockerfile) & [`ops/docker/entrypoint.sh`](./ops/docker/entrypoint.sh) — Python 3.14 + `uv` production container with non-root user and `/api/v1/health` healthcheck
+- [`render.yaml`](./render.yaml) — Render Blueprint provisioning Managed PostgreSQL and the Docker Web Service with zero-downtime migrations (`alembic upgrade head`) and one-time historical CSV seeding (`football-analytics bootstrap-data --only-if-empty`)
+- [`docker-compose.yml`](./docker-compose.yml) — Local production-mirror stack (`docker compose up --build`)
+- [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md) — Step-by-step Beta Go-Live Runbook covering Render setup, Vercel `/api/*` proxy rewrite configuration, Bachs Live mode cutover, and pre-launch smoke tests
+
 The companion React frontend lives in the sibling directory [`../football-web`](../football-web).
 

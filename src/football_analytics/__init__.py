@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from football_analytics.analytics import predict_fixture
 from football_analytics.db.repository import FootballRepository
 from football_analytics.db.session import SessionLocal
 from football_analytics.ingestion.api_football import ApiFootballClient
+from football_analytics.ingestion.bootstrap import bootstrap_historical_data
 from football_analytics.ingestion.bulk import bulk_ingest
 from football_analytics.ingestion.csv_sync import download_and_ingest_latest_csvs
 from football_analytics.ingestion.live_sync import sync_live_competition_season
@@ -34,6 +36,29 @@ def main() -> None:
     bulk_ingest_parser.add_argument("directory", type=Path)
     bulk_ingest_parser.add_argument("--competition-name", required=True)
     bulk_ingest_parser.add_argument("--competition-code", required=True)
+
+    bootstrap_parser = subcommands.add_parser(
+        "bootstrap-data",
+        help="Idempotently seed historical CSVs for all leagues into the database",
+    )
+    bootstrap_parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=None,
+        help="Root directory for league CSVs (defaults to CSV_DATA_DIR)",
+    )
+    bootstrap_parser.add_argument(
+        "--league",
+        action="append",
+        dest="leagues",
+        default=None,
+        help="Repeat to seed specific leagues (defaults to all supported leagues)",
+    )
+    bootstrap_parser.add_argument(
+        "--only-if-empty",
+        action="store_true",
+        help="Skip seeding immediately if the matches table already contains rows",
+    )
 
     sync_parser = subcommands.add_parser(
         "sync-fixtures",
@@ -152,8 +177,29 @@ def main() -> None:
         "serve",
         help="Run the Football Engine Lab FastAPI server (/api/v1)",
     )
-    serve_parser.add_argument("--host", default="127.0.0.1")
-    serve_parser.add_argument("--port", type=int, default=8000)
+    serve_parser.add_argument("--host", default=os.getenv("HOST", "127.0.0.1"))
+    serve_parser.add_argument(
+        "--port",
+        type=int,
+        default=int(os.getenv("PORT", "8000")),
+    )
+    serve_parser.add_argument(
+        "--workers",
+        type=int,
+        default=max(1, int(os.getenv("WEB_CONCURRENCY", "1"))),
+        help="Number of uvicorn worker processes (default: WEB_CONCURRENCY or 1)",
+    )
+    serve_parser.add_argument(
+        "--proxy-headers",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Trust X-Forwarded-For / X-Forwarded-Proto headers from reverse proxies",
+    )
+    serve_parser.add_argument(
+        "--forwarded-allow-ips",
+        default=os.getenv("FORWARDED_ALLOW_IPS", "*"),
+        help="Trusted proxy IPs for forwarded headers (default: '*')",
+    )
     serve_parser.add_argument(
         "--reload",
         action="store_true",
@@ -207,6 +253,49 @@ def main() -> None:
                 indent=2,
             )
         )
+        return
+
+    if arguments.command == "bootstrap-data":
+        summary = bootstrap_historical_data(
+            data_dir=arguments.data_dir,
+            leagues=arguments.leagues,
+            only_if_empty=arguments.only_if_empty,
+        )
+        print(
+            json.dumps(
+                {
+                    "data_dir": summary.data_dir,
+                    "started_at": summary.started_at.isoformat(),
+                    "completed_at": summary.completed_at.isoformat(),
+                    "skipped_because_non_empty": summary.skipped_because_non_empty,
+                    "existing_db_matches": summary.existing_db_matches,
+                    "leagues_attempted": summary.leagues_attempted,
+                    "leagues_seeded": summary.leagues_seeded,
+                    "leagues_failed": summary.leagues_failed,
+                    "total_created_matches": summary.total_created_matches,
+                    "total_existing_matches": summary.total_existing_matches,
+                    "results": [
+                        {
+                            "competition_code": item.competition_code,
+                            "competition_name": item.competition_name,
+                            "directory": item.directory,
+                            "status": item.status,
+                            "files_processed": item.files_processed,
+                            "created_matches": item.created_matches,
+                            "existing_matches": item.existing_matches,
+                            "ignored_incomplete_matches": (
+                                item.ignored_incomplete_matches
+                            ),
+                            "error": item.error,
+                        }
+                        for item in summary.results
+                    ],
+                },
+                indent=2,
+            )
+        )
+        if summary.leagues_failed > 0 and summary.leagues_seeded == 0:
+            sys.exit(1)
         return
 
     if arguments.command == "api-status":
@@ -369,6 +458,9 @@ def main() -> None:
             factory=True,
             host=arguments.host,
             port=arguments.port,
+            workers=1 if arguments.reload else arguments.workers,
+            proxy_headers=arguments.proxy_headers,
+            forwarded_allow_ips=arguments.forwarded_allow_ips,
             reload=arguments.reload,
         )
         return

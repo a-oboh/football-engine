@@ -1,0 +1,43 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: football
+      POSTGRES_PASSWORD: football_local_dev
+      POSTGRES_DB: football_quant
+    ports:
+      - "5433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U football -d football_quant"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    environment:
+      APP_ENV: development
+      DATABASE_URL: postgresql+psycopg://football:football_local_dev@db:5432/football_quant
+      RUN_MIGRATIONS_ON_START: "true"
+      BOOTSTRAP_DATA_ON_START: "true"
+      SHOW_INTERNAL_DETAILS: "true"
+      AUTH_ENFORCED: "true"
+      AUTH_SECRET_KEY: local-docker-dev-secret-replace-in-production-32b
+      AUTH_COOKIE_SECURE: "false"
+      AUTH_COOKIE_SAMESITE: lax
+      FRONTEND_URL: http://localhost:5173
+      CORS_ORIGINS: http://localhost:5173,http://127.0.0.1:5173
+      AUTO_SYNC_ENABLED: "false"
+      AUTO_CSV_SYNC_ENABLED: "false"
+
+volumes:
+  pgdata:

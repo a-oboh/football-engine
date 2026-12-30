@@ -1,19 +1,17 @@
+import os
 from logging.config import fileConfig
 
-from sqlalchemy import engine_from_config
-from sqlalchemy import pool
-
 from alembic import context
-from football_analytics.db.base import Base
-from football_analytics.db import models
-
-import os
 from dotenv import load_dotenv
+from sqlalchemy import engine_from_config, pool
 
+from football_analytics.db import models  # noqa: F401
+from football_analytics.db.base import Base
+from football_analytics.db.session import normalize_database_url
 
 load_dotenv()
 
-database_url = os.environ["DATABASE_URL"]
+database_url = normalize_database_url(os.environ["DATABASE_URL"])
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.

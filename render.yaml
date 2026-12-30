@@ -1,0 +1,109 @@
+# Render Infrastructure-as-Code Blueprint for Football Engine Lab (Beta)
+# Deploy via Render Dashboard -> New -> Blueprint and connect this repository.
+# See docs/DEPLOYMENT.md for the full Beta Go-Live Runbook (Vercel proxy + Bachs Live).
+
+databases:
+  - name: football-engine-db
+    databaseName: football_quant
+    user: football_engine
+    plan: basic-256mb
+
+services:
+  - type: web
+    name: football-engine-api
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: starter
+    healthCheckPath: /api/v1/health
+    preDeployCommand: alembic upgrade head && football-analytics bootstrap-data --only-if-empty
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: football-engine-db
+          property: connectionString
+      - key: APP_ENV
+        value: production
+      - key: LOG_LEVEL
+        value: INFO
+      - key: LOG_FORMAT
+        value: json
+      - key: SHOW_INTERNAL_DETAILS
+        value: "false"
+      - key: AUTH_ENFORCED
+        value: "true"
+      - key: AUTH_COOKIE_SECURE
+        value: "true"
+      - key: AUTH_COOKIE_SAMESITE
+        value: lax
+      - key: AUTH_SECRET_KEY
+        generateValue: true
+      - key: ADMIN_API_KEY
+        generateValue: true
+      - key: WEB_CONCURRENCY
+        value: "1"
+      - key: RUN_MIGRATIONS_ON_START
+        value: "false"
+      - key: BOOTSTRAP_DATA_ON_START
+        value: "false"
+      - key: FREE_DAILY_PREDICTIONS_LIMIT
+        value: "10"
+      - key: FREE_DAILY_EVALUATIONS_LIMIT
+        value: "2"
+      - key: EVALUATION_RATE_LIMIT_PER_MIN
+        value: "6"
+      - key: PREDICTION_RATE_LIMIT_PER_MIN
+        value: "60"
+      - key: FEEDBACK_RATE_LIMIT_PER_MIN
+        value: "5"
+      - key: AUTH_RATE_LIMIT_PER_MIN
+        value: "20"
+      - key: AUTO_SYNC_ENABLED
+        value: "true"
+      - key: AUTO_SYNC_INTERVAL_HOURS
+        value: "6"
+      - key: AUTO_CSV_SYNC_ENABLED
+        value: "true"
+      - key: AUTO_CSV_SYNC_INTERVAL_HOURS
+        value: "24"
+      - key: LIVE_SYNC_LEAGUES
+        value: EPL,LA_LIGA,ITALY_SERIE_A,BUNDESLIGA,LIGUE_1,ENG_CHAMP
+      - key: CSV_DATA_DIR
+        value: src/data/raw
+      - key: FOOTBALL_DATA_BASE_URL
+        value: https://api.football-data.org/v4
+      - key: API_FOOTBALL_BASE_URL
+        value: https://v3.football.api-sports.io
+      # ---- Set these secrets manually in Render Dashboard after Blueprint creation ----
+      # Public Vercel frontend URL (e.g. https://football-web.vercel.app or https://app.yourdomain.com)
+      - key: FRONTEND_URL
+        sync: false
+      # Comma-separated allowed browser origins (include your Vercel production URL & custom domain)
+      - key: CORS_ORIGINS
+        sync: false
+      # Live data providers
+      - key: FOOTBALL_DATA_API_KEY
+        sync: false
+      - key: API_FOOTBALL_KEY
+        sync: false
+      # Bachs LIVE Billing (sk_live_..., Live recurring product IDs, Live webhook signing secret)
+      - key: BACHS_API_KEY
+        sync: false
+      - key: BACHS_PRO_PRODUCT_ID
+        sync: false
+      - key: BACHS_PRO_YEARLY_PRODUCT_ID
+        sync: false
+      - key: BACHS_WEBHOOK_SECRET
+        sync: false
+      # Public redirect URLs after Bachs hosted checkout (e.g. https://<your-app>/account?checkout=success)
+      - key: BACHS_CHECKOUT_SUCCESS_URL
+        sync: false
+      - key: BACHS_CHECKOUT_CANCEL_URL
+        sync: false
+      # Optional Google OAuth 2.0 (leave blank to keep Google sign-in disabled)
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: GOOGLE_REDIRECT_URI
+        sync: false
