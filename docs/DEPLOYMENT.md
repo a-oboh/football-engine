@@ -81,8 +81,8 @@ docker compose down -v
 | `BACHS_PRO_PRODUCT_ID` | Bachs **Live** Monthly Pro product ID (`prod_...`) |
 | `BACHS_PRO_YEARLY_PRODUCT_ID` | Bachs **Live** Yearly Pro product ID (`prod_...`) |
 | `BACHS_WEBHOOK_SECRET` | Bachs **Live** webhook signing secret (`whsec_...`) |
-| `BACHS_CHECKOUT_SUCCESS_URL` | `https://<your-vercel-domain>/account?checkout=success` |
-| `BACHS_CHECKOUT_CANCEL_URL` | `https://<your-vercel-domain>/account?checkout=canceled` |
+| `BACHS_CHECKOUT_SUCCESS_URL` | `https://<your-vercel-domain>/account?billing=success` |
+| `BACHS_CHECKOUT_CANCEL_URL` | `https://<your-vercel-domain>/account?billing=canceled` |
 | `GOOGLE_CLIENT_ID` | Leave blank for email/password-only beta |
 | `GOOGLE_CLIENT_SECRET` | Leave blank for email/password-only beta |
 | `GOOGLE_REDIRECT_URI` | Leave blank (or `https://<your-vercel-domain>/api/v1/auth/google/callback` when enabling Google OAuth) |
@@ -101,14 +101,14 @@ Confirm `"status": "ok"`, `"database": "connected"`, and non-zero `total_matches
 
 ## Phase 2 — Deploy Frontend (`football-web`) on Vercel with `/api/*` Proxy
 
-1. Add a `vercel.json` file at the root of your `football-web` repository (replace `<your-api>.onrender.com` with your actual Render hostname):
+1. `football-web/vercel.json` is already configured with the `/api/:path*` proxy rewrite, SPA fallback, `Cache-Control: private, no-store` on `/api/*`, and security headers. Verify the Render destination hostname in `football-web/vercel.json` matches your deployed Render URL (defaults to `https://football-engine-api.onrender.com`):
 
 ```json
 {
   "rewrites": [
     {
       "source": "/api/:path*",
-      "destination": "https://<your-api>.onrender.com/api/:path*"
+      "destination": "https://football-engine-api.onrender.com/api/:path*"
     },
     {
       "source": "/((?!api/).*)",
@@ -144,8 +144,8 @@ Complete every item in the **Bachs Live Dashboard** before opening Beta signups:
      - `invoice.payment_failed`
    - Copy the generated Live signing secret (`whsec_...`) → set `BACHS_WEBHOOK_SECRET` on Render.
 5. **Configure Public Checkout Redirect URLs** on Render:
-   - `BACHS_CHECKOUT_SUCCESS_URL=https://<your-vercel-domain>/account?checkout=success`
-   - `BACHS_CHECKOUT_CANCEL_URL=https://<your-vercel-domain>/account?checkout=canceled`
+   - `BACHS_CHECKOUT_SUCCESS_URL=https://<your-vercel-domain>/account?billing=success`
+   - `BACHS_CHECKOUT_CANCEL_URL=https://<your-vercel-domain>/account?billing=canceled`
 6. **Configure Bachs Customer Portal settings** in the Bachs Live Dashboard:
    - Enable payment method updates, subscription cancellation (end-of-period vs immediate), and plan switching if desired.
 7. **Check Render startup logs** after redeploying:
@@ -186,5 +186,5 @@ Run through each check against your live Vercel URL before inviting beta users:
 - [ ] `POST /api/v1/sync/all` without `X-Admin-Key` returns `403`
 - [ ] Register a new account via the Vercel UI → reload page → verify `GET /api/v1/auth/me` stays authenticated (confirms `fq_session` cookie works over HTTPS through Vercel `/api/*` rewrite)
 - [ ] Run predictions/evaluations as a free user → confirm daily quota counts increment and return `402` (`QUOTA_EXCEEDED`) once exhausted
-- [ ] Complete one real Bachs Live checkout flow → verify redirect back to `/account?checkout=success`, `200` webhook delivery in Bachs Dashboard, and account tier upgrades to `pro`
+- [ ] Complete one real Bachs Live checkout flow → verify redirect back to `/account?billing=success`, `200` webhook delivery in Bachs Dashboard, and account tier upgrades to `pro`
 - [ ] Open Bachs Customer Portal from `/account` → cancel the test subscription → verify `customer.subscription.updated` / `customer.subscription.deleted` syncs accurately in `/api/v1/billing/status`

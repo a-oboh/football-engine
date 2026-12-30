@@ -14,6 +14,7 @@ from football_analytics.core.logging import current_request_id, get_logger
 logger = get_logger("football_analytics.api.http")
 
 _MAX_REQUEST_ID_LENGTH = 64
+_NO_STORE_PREFIXES = ("/api/v1/auth", "/api/v1/billing")
 
 
 def _resolve_request_id(request: Request) -> str:
@@ -55,6 +56,13 @@ async def request_context_and_logging_middleware(
     else:
         duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
         response.headers["X-Request-ID"] = request_id
+        if request.url.path.startswith(_NO_STORE_PREFIXES):
+            response.headers.setdefault("Cache-Control", "private, no-store")
+            existing_vary = response.headers.get("Vary", "")
+            vary_tokens = [t.strip() for t in existing_vary.split(",") if t.strip()]
+            if "Cookie" not in vary_tokens:
+                vary_tokens.append("Cookie")
+                response.headers["Vary"] = ", ".join(vary_tokens)
         log_fn = (
             logger.debug
             if request.url.path == "/api/v1/health" and response.status_code < 400

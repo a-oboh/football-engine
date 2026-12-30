@@ -128,3 +128,8 @@ def test_request_id_middleware_echoes_and_generates_header() -> None:
     res_custom = client.get("/api/v1/models", headers={"X-Request-ID": "trace-abc-99"})
     assert res_custom.status_code == 200
     assert res_custom.headers.get("X-Request-ID") == "trace-abc-99"
+
+    res_billing = client.get("/api/v1/billing/plans")
+    assert res_billing.status_code == 200
+    assert res_billing.headers.get("Cache-Control") == "private, no-store"
+    assert "Cookie" in res_billing.headers.get("Vary", "")

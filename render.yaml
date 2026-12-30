@@ -95,7 +95,7 @@ services:
         sync: false
       - key: BACHS_WEBHOOK_SECRET
         sync: false
-      # Public redirect URLs after Bachs hosted checkout (e.g. https://<your-app>/account?checkout=success)
+      # Public redirect URLs after Bachs hosted checkout (e.g. https://<your-app>/account?billing=success)
       - key: BACHS_CHECKOUT_SUCCESS_URL
         sync: false
       - key: BACHS_CHECKOUT_CANCEL_URL

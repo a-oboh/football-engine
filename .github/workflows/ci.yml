@@ -1,0 +1,46 @@
+name: Backend CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+
+jobs:
+  test-and-validate:
+    name: Pytest, Ruff & Deployment Config Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.14 and install dependencies
+        run: uv sync --frozen
+
+      - name: Run unit and API test suite
+        env:
+          DATABASE_URL: "sqlite:///:memory:"
+        run: uv run pytest -q --ignore=tests/db/test_connection.py
+
+      - name: Lint core, analytics, and API packages
+        run: |
+          uv run ruff check \
+            src/football_analytics/core/ \
+            src/football_analytics/analytics/ \
+            src/football_analytics/api/main.py \
+            src/football_analytics/api/metadata.py \
+            src/football_analytics/api/runtime.py \
+            src/football_analytics/api/middleware.py \
+            src/football_analytics/api/dependencies.py \
+            src/football_analytics/api/serializers/ \
+            src/football_analytics/api/routers/
+
+      - name: Validate deployment scripts and manifests
+        run: |
+          bash -n ops/docker/entrypoint.sh
+          uv run python -c "import yaml, pathlib; [yaml.safe_load(pathlib.Path(p).read_text()) for p in ('render.yaml', 'docker-compose.yml')]"
