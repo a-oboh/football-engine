@@ -1,0 +1,14 @@
+# Football Engine production crontab example
+# Install with: crontab -e (replace /srv/football-engine and uv path as needed)
+# Logs go to /var/log/football-engine/
+
+SHELL=/bin/bash
+PATH=/usr/local/bin:/usr/bin:/bin
+
+# 1. Daily CSV sync (04:30 UTC): download latest football-data.co.uk CSVs for all
+#    configured leagues and ingest any new matches + closing bookmaker odds.
+30 4 * * * cd /srv/football-engine && uv run football-analytics sync-csvs >> /var/log/football-engine/sync-csvs.log 2>&1
+
+# 2. Live API sync (every 6 hours): pull newly finished results and upcoming
+#    scheduled fixtures from football-data.org (with api-football.com fallback).
+0 */6 * * * cd /srv/football-engine && uv run football-analytics sync-all >> /var/log/football-engine/sync-all.log 2>&1
