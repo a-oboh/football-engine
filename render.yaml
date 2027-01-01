@@ -15,6 +15,7 @@ services:
     dockerfilePath: ./Dockerfile
     dockerContext: .
     plan: starter
+    autoDeployTrigger: "off"
     healthCheckPath: /api/v1/health
     preDeployCommand: alembic upgrade head && football-analytics bootstrap-data --only-if-empty
     envVars:

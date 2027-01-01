@@ -1,0 +1,110 @@
+name: Release & Deploy to Render
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing git tag to deploy (e.g. v0.1.0-beta.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Release Gate (Tests, Lint & Manifests)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout tagged commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Run unit and API tests
+        env:
+          DATABASE_URL: "sqlite:///:memory:"
+        run: uv run pytest -q --ignore=tests/db/test_connection.py
+
+      - name: Lint core, analytics, and API packages
+        run: |
+          uv run ruff check \
+            src/football_analytics/core/ \
+            src/football_analytics/analytics/ \
+            src/football_analytics/api/main.py \
+            src/football_analytics/api/metadata.py \
+            src/football_analytics/api/runtime.py \
+            src/football_analytics/api/middleware.py \
+            src/football_analytics/api/dependencies.py \
+            src/football_analytics/api/serializers/ \
+            src/football_analytics/api/routers/
+
+      - name: Validate deployment manifests
+        run: |
+          bash -n ops/docker/entrypoint.sh
+          uv run python -c "import yaml, pathlib; [yaml.safe_load(pathlib.Path(p).read_text()) for p in ('render.yaml', 'docker-compose.yml')]"
+
+  deploy-render:
+    name: Trigger Render Deploy for Tagged Commit
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout tagged commit to resolve exact SHA
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+
+      - name: Trigger Render deployment via API
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_SERVICE_ID: ${{ secrets.RENDER_SERVICE_ID }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RENDER_API_KEY}" ] || [ -z "${RENDER_SERVICE_ID}" ]; then
+            echo "::error::Missing RENDER_API_KEY or RENDER_SERVICE_ID repository secrets."
+            exit 1
+          fi
+
+          COMMIT_SHA="$(git rev-parse HEAD)"
+          echo "Deploying release tag ${RELEASE_TAG} (commit ${COMMIT_SHA}) to Render service ${RENDER_SERVICE_ID}..."
+
+          RESPONSE="$(curl -fsSL -X POST \
+            "https://api.render.com/v1/services/${RENDER_SERVICE_ID}/deploys" \
+            -H "Authorization: Bearer ${RENDER_API_KEY}" \
+            -H "Content-Type: application/json" \
+            -d "{\"commitId\": \"${COMMIT_SHA}\"}")"
+
+          echo "Render deploy triggered: ${RESPONSE}"
+
+  github-release:
+    name: Publish GitHub Release
+    needs: deploy-render
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create GitHub Release with auto-generated notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          PRERELEASE_FLAG=""
+          if [[ "${TAG_NAME}" == *-* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          gh release create "${TAG_NAME}" \
+            --title "${TAG_NAME}" \
+            --generate-notes \
+            ${PRERELEASE_FLAG} || true

@@ -58,18 +58,30 @@ docker compose down -v
 
 ---
 
-## Phase 1 — Deploy Backend & PostgreSQL on Render
+## Phase 1 — Deploy Backend & PostgreSQL on Render (Tagged Releases)
 
-1. Push your branch (or merge to `main`) on GitHub.
-2. In the **Render Dashboard**, click **New → Blueprint** and select the `football-engine` repository.
+`render.yaml` sets `autoDeployTrigger: "off"` so normal commits to `dev`/`main` never trigger unexpected production deploys. Instead, pushing a version tag (`v*`, e.g. `v0.1.0-beta.1`) runs the release gate in [`.github/workflows/release-deploy.yml`](../.github/workflows/release-deploy.yml) and deploys that exact commit SHA to Render.
+
+1. Push your branch to GitHub.
+2. In the **Render Dashboard**, click **New → Blueprint** and select the `football-engine` repository (one-time provisioning).
 3. Render reads [`render.yaml`](../render.yaml) and provisions:
    - **`football-engine-db`** — Managed PostgreSQL (`basic-256mb`)
    - **`football-engine-api`** — Docker Web Service (`starter`) with:
+     - `autoDeployTrigger: "off"` (tag-driven releases only)
      - `healthCheckPath: /api/v1/health`
      - `preDeployCommand: alembic upgrade head && football-analytics bootstrap-data --only-if-empty`
      - Auto-generated `AUTH_SECRET_KEY` and `ADMIN_API_KEY`
      - `APP_ENV=production`, `AUTH_ENFORCED=true`, `AUTH_COOKIE_SECURE=true`, `AUTH_COOKIE_SAMESITE=lax`, `SHOW_INTERNAL_DETAILS=false`
-4. During Blueprint creation (or in **Service → Environment**), populate the `sync: false` environment variables:
+4. Add two GitHub repository secrets (**GitHub → Settings → Secrets and variables → Actions**) for tag-based deploys:
+   - `RENDER_API_KEY` — create in **Render Account Settings → API Keys**
+   - `RENDER_SERVICE_ID` — copy `srv-...` from the `football-engine-api` URL in Render Dashboard
+5. Cut and push a release tag whenever you want to deploy:
+   ```bash
+   git tag -a v0.1.0-beta.1 -m "Beta release v0.1.0-beta.1"
+   git push origin v0.1.0-beta.1
+   ```
+   GitHub Actions runs tests/lint, triggers Render to deploy that exact tagged commit, and creates a GitHub Release (tags containing `-beta`/`-rc` are automatically marked as prereleases).
+6. During Blueprint creation (or in **Service → Environment**), populate the `sync: false` environment variables:
 
 | Variable | Value for Beta |
 | --- | --- |
